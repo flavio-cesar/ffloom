@@ -1,0 +1,52 @@
+{
+  "name": "ffloom",
+  "version": "0.1.0",
+  "description": "Maintained, TypeScript-first drop-in replacement for fluent-ffmpeg with zero runtime dependencies, Promise/AbortSignal support, and FFmpeg 7-9 compatibility",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/index.cjs",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.cjs"
+    }
+  },
+  "files": [
+    "dist/",
+    "LICENSE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "ffmpeg",
+    "ffprobe",
+    "fluent-ffmpeg",
+    "fluent-ffmpeg-alternative",
+    "fluent-ffmpeg-replacement",
+    "video",
+    "audio",
+    "typescript",
+    "esm",
+    "nodejs"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flavio-cesar/ffloom.git"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:unit": "node --test test/unit.test.mjs",
+    "test:integration": "node --test test/integration.test.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  }
+}
