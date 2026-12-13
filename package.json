@@ -40,7 +40,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test test/unit.test.mjs test/integration.test.mjs",
     "test:unit": "node --test test/unit.test.mjs",
     "test:integration": "node --test test/integration.test.mjs",
     "typecheck": "tsc --noEmit"
