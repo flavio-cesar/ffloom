@@ -1,10 +1,26 @@
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
+
+/**
+ * End a process at once. On Windows, ffmpeg is often a small launcher (Chocolatey, Scoop)
+ * that starts the real program. Killing only the launcher would leave ffmpeg running.
+ */
+export function forceKill(child: ChildProcess): void {
+  if (process.platform !== "win32" || child.pid === undefined) {
+    child.kill("SIGKILL");
+    return;
+  }
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const last = () => child.kill("SIGKILL");
+  spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" })
+    .on("error", last)
+    .on("exit", last);
+}
 
 /**
  * Call back once the process is gone and its output was read.
  *
- * When we killed it (`forced`), do not wait forever for "close": a launcher such as a
- * Chocolatey shim can die and leave its own child holding the pipes.
+ * When we killed it (`forced`), do not wait forever for "close": a program it started may
+ * still be holding the pipes.
  */
 export function onClosed(
   child: ChildProcess,

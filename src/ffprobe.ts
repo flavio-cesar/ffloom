@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
-import { onClosed } from "./child.js";
+import { forceKill, onClosed } from "./child.js";
 import { FfloomError } from "./errors.js";
 import { resolveFfprobeExecutable } from "./state.js";
 import type { FfprobeData, FfprobeOptions } from "./types.js";
@@ -97,7 +97,7 @@ export function ffprobeAsync(
     /** Stop ffprobe and report `err` once the process is gone. */
     const stop = (err: FfloomError) => {
       failure ??= err;
-      child.kill("SIGKILL");
+      forceKill(child);
     };
     const onAbort = () => stop(aborted());
     const onInputError = (cause: Error) => {

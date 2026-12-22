@@ -12,15 +12,15 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
 const cli = (cwd, ...args) =>
   spawnSync(process.execPath, [path.join(root, "bin/ffloom.mjs"), ...args], { cwd, encoding: "utf8" });
-const project = (name) => {
+const project = async (name) => {
   const dir = path.join(tempDir(), name);
-  fs.cpSync(path.join(root, "test/fixtures/projects", name), dir, { recursive: true });
+  await fs.promises.cp(path.join(root, "test/fixtures/projects", name), dir, { recursive: true });
   return dir;
 };
 const read = (...parts) => fs.readFileSync(path.join(...parts), "utf8");
 
-test("a dry run reports everything and writes nothing", () => {
-  const dir = project("server");
+test("a dry run reports everything and writes nothing", async () => {
+  const dir = await project("server");
   const before = read(dir, "src/legacy.js");
   const { stdout, status } = cli(dir, "migrate");
   assert.equal(status, 0);
@@ -29,8 +29,8 @@ test("a dry run reports everything and writes nothing", () => {
   assert.equal(read(dir, "src/legacy.js"), before);
 });
 
-test("converts imports, dynamic imports and mocks, and nothing else", () => {
-  const dir = project("server");
+test("converts imports, dynamic imports and mocks, and nothing else", async () => {
+  const dir = await project("server");
   const { stdout } = cli(dir, "migrate", "--write");
   assert.match(read(dir, "src/thumbs.ts"), /import ffmpeg, \{ type FfprobeData \} from "ffloom";/);
   assert.match(read(dir, "src/thumbs.ts"), /\/\/ Moved here from the old fluent-ffmpeg helper\./);
@@ -54,8 +54,8 @@ test("converts imports, dynamic imports and mocks, and nothing else", () => {
   ].sort());
 });
 
-test("package.json: swaps the dependency and keeps the file's style", () => {
-  const dir = project("server");
+test("package.json: swaps the dependency and keeps the file's style", async () => {
+  const dir = await project("server");
   cli(dir, "migrate", "--write");
   const text = read(dir, "package.json");
   const pkg = JSON.parse(text);
@@ -63,21 +63,21 @@ test("package.json: swaps the dependency and keeps the file's style", () => {
   assert.deepEqual(pkg.devDependencies, { typescript: "^5.0.0" });
   assert.match(text, /^ {4}"name"/m);
 
-  const cliDir = project("cli");
+  const cliDir = await project("cli");
   cli(cliDir, "migrate", "--write");
   const crlf = read(cliDir, "package.json");
   assert.equal(crlf.replace(/\r\n/g, "").includes("\n"), false);
   assert.ok(crlf.endsWith("}"));
 });
 
-test("a second run finds no imports left to change", () => {
-  const dir = project("cli");
+test("a second run finds no imports left to change", async () => {
+  const dir = await project("cli");
   cli(dir, "migrate", "--write");
   assert.match(cli(dir, "migrate").stdout, /No use of fluent-ffmpeg found/);
 });
 
 test("the converted CommonJS project really works", async () => {
-  const dir = project("cli");
+  const dir = await project("cli");
   cli(dir, "migrate", "--write");
   fs.mkdirSync(path.join(dir, "node_modules"));
   fs.symlinkSync(root, path.join(dir, "node_modules/ffloom"), "junction");
@@ -87,7 +87,7 @@ test("the converted CommonJS project really works", async () => {
   assert.equal((await ffprobeAsync(path.join(dir, "out.avi"))).streams[0].width, 32);
 });
 
-test("code that is easy to misread", () => {
+test("code that is easy to misread", async () => {
   const cases = [
     ['const re = /"/; const f = require("fluent-ffmpeg"); // "', 1],
     ["const x = a / b; const f = require('fluent-ffmpeg') / 2;", 1],
@@ -107,7 +107,7 @@ test("code that is easy to misread", () => {
   }
 });
 
-test("package.json already on ffloom, or without fluent-ffmpeg, stays as it is", () => {
+test("package.json already on ffloom, or without fluent-ffmpeg, stays as it is", async () => {
   const same = '{"dependencies":{"ffloom":"^0.2.0"}}';
   assert.deepEqual(migratePackageJson(same, version), { code: same, changes: 0, warnings: [] });
   const both = migratePackageJson('{"dependencies":{"fluent-ffmpeg":"1","ffloom":"^9.0.0"}}', version);
@@ -116,7 +116,7 @@ test("package.json already on ffloom, or without fluent-ffmpeg, stays as it is",
   assert.equal(pinned.warnings.length, 1);
 });
 
-test("the command line explains wrong use", () => {
+test("the command line explains wrong use", async () => {
   assert.equal(cli(root, "--version").stdout.trim(), version);
   assert.equal(cli(root).status, 1);
   assert.match(cli(root, "migrate", "--wirte").stderr, /Unknown option: --wirte/);

@@ -5,7 +5,7 @@ import os from "node:os";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { applyAliases, type AliasMethods } from "./aliases.js";
 import { getCodecs, getEncoders, getFilters, getFormats } from "./capabilities.js";
-import { onClosed } from "./child.js";
+import { forceKill, onClosed } from "./child.js";
 import { exitError, FfloomError, killedError, NotSupportedError } from "./errors.js";
 import { ffprobeAsync, parseProbeArguments, toCallback, type FfprobeCallback } from "./ffprobe.js";
 import { mapArgument, normalizeFilters } from "./filters.js";
@@ -595,7 +595,7 @@ export class FfmpegCommand extends EventEmitter {
     if (!job.proc) return this; // Not spawned yet: start() will see the signal.
 
     if (signal === "SIGKILL") {
-      job.proc.kill(signal);
+      forceKill(job.proc);
       return this;
     }
     // Windows has no signals: Node would terminate the process. Typing "q" is the clean way.
@@ -603,7 +603,7 @@ export class FfmpegCommand extends EventEmitter {
     if (process.platform === "win32" && canType) job.proc.stdin?.write("q\n");
     else job.proc.kill(signal);
 
-    const timer = setTimeout(() => job.proc?.kill("SIGKILL"), this.options.killTimeout ?? 3000);
+    const timer = setTimeout(() => job.proc && forceKill(job.proc), this.options.killTimeout ?? 3000);
     job.cleanup.push(() => clearTimeout(timer));
     return this;
   }
@@ -629,7 +629,7 @@ export class FfmpegCommand extends EventEmitter {
   private stop(job: Job, reason: FfloomError): void {
     if (job.finished) return;
     job.failure ??= reason;
-    job.proc?.kill("SIGKILL");
+    if (job.proc) forceKill(job.proc);
   }
 
   /** Report the result exactly once. */
