@@ -1,23 +1,31 @@
 {
   "name": "ffloom",
-  "version": "0.1.0",
-  "description": "Maintained, TypeScript-first drop-in replacement for fluent-ffmpeg with zero runtime dependencies, Promise/AbortSignal support, and FFmpeg 7-9 compatibility",
+  "version": "0.2.0",
+  "description": "Maintained replacement for fluent-ffmpeg: same API, TypeScript types, zero dependencies, promises and AbortSignal",
   "license": "MIT",
-  "type": "module",
-  "main": "./dist/cjs/index.cjs",
-  "module": "./dist/esm/index.js",
-  "types": "./dist/esm/index.d.ts",
+  "main": "./dist/cjs/index.js",
+  "types": "./dist/cjs/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/esm/index.d.ts",
-      "import": "./dist/esm/index.js",
-      "require": "./dist/cjs/index.cjs"
-    }
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "ffloom": "bin/ffloom.mjs"
   },
   "files": [
+    "bin/",
+    "codemod/",
     "dist/",
-    "LICENSE",
-    "README.md"
+    "MIGRATING.md"
   ],
   "engines": {
     "node": ">=18.0.0"
@@ -40,10 +48,20 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --test test/unit.test.mjs test/integration.test.mjs",
-    "test:unit": "node --test test/unit.test.mjs",
-    "test:integration": "node --test test/integration.test.mjs",
-    "typecheck": "tsc --noEmit"
+    "prepack": "npm run build",
+    "test": "node --test test/unit.test.mjs test/parity.test.mjs test/types.test.mjs test/codemod.test.mjs test/package.test.mjs test/ffprobe.test.mjs test/run.test.mjs"
+  },
+  "peerDependencies": {
+    "@ffbins/ffmpeg": ">=9",
+    "@ffbins/ffprobe": ">=9"
+  },
+  "peerDependenciesMeta": {
+    "@ffbins/ffmpeg": {
+      "optional": true
+    },
+    "@ffbins/ffprobe": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

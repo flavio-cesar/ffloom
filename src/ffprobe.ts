@@ -1,289 +1,235 @@
 import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
+import { onClosed } from "./child.js";
 import { FfloomError } from "./errors.js";
 import { resolveFfprobeExecutable } from "./state.js";
-import type {
-  FfprobeChapter,
-  FfprobeData,
-  FfprobeFormat,
-  FfprobeOptions,
-  FfprobeStream,
-} from "./types.js";
+import type { FfprobeData, FfprobeOptions } from "./types.js";
 
-const NUMERIC_FORMAT_FIELDS = new Set([
-  "nb_streams",
-  "nb_programs",
-  "start_time",
-  "duration",
-  "size",
-  "bit_rate",
-  "probe_score",
-]);
+type Json = Record<string, unknown>;
 
-const NUMERIC_STREAM_FIELDS = new Set([
-  "index",
-  "width",
-  "height",
-  "coded_width",
-  "coded_height",
-  "has_b_frames",
-  "sample_rate",
-  "channels",
-  "bits_per_sample",
-  "bits_per_raw_sample",
+/** Fields ffprobe's text output prints as "N/A" and its JSON output leaves out. */
+const OPTIONAL_STREAM_FIELDS = [
+  "id",
   "start_pts",
   "start_time",
   "duration_ts",
   "duration",
   "bit_rate",
   "max_bit_rate",
+  "bits_per_raw_sample",
   "nb_frames",
   "nb_read_frames",
   "nb_read_packets",
-]);
+];
+const OPTIONAL_VIDEO_FIELDS = ["sample_aspect_ratio", "display_aspect_ratio", "timecode"];
+const OPTIONAL_FORMAT_FIELDS = ["start_time", "duration", "size", "bit_rate"];
 
-const NUMERIC_CHAPTER_FIELDS = new Set([
-  "id",
-  "start",
-  "start_time",
-  "end",
-  "end_time",
-]);
-
-function coerceNumericValue(val: unknown): unknown {
-  if (typeof val === "number") return val;
-  if (typeof val !== "string") return val;
-  const trimmed = val.trim();
-  if (trimmed === "" || trimmed === "N/A") return "N/A";
-  const num = Number(trimmed);
-  return Number.isFinite(num) ? num : val;
+/** fluent-ffmpeg turns every plain decimal value into a number, except inside tags. */
+function convert(raw: unknown, optional: string[]): Json {
+  const out: Json = {};
+  for (const [key, value] of Object.entries((raw ?? {}) as Json)) {
+    out[key] =
+      typeof value === "string" && /^\d+(\.\d+)?$/.test(value) ? Number(value) : value;
+  }
+  for (const key of optional) out[key] ??= "N/A";
+  return out;
 }
 
-function normalizeRecord<T extends Record<string, unknown>>(
-  raw: Record<string, unknown> | undefined,
-  numericKeys: Set<string>
-): T {
-  const out: Record<string, unknown> = {};
-  if (!raw || typeof raw !== "object") {
-    return out as T;
-  }
-  for (const [k, v] of Object.entries(raw)) {
-    out[k] = numericKeys.has(k) ? coerceNumericValue(v) : v;
-  }
-  return out as T;
-}
-
-/**
- * Normalize ffprobe -print_format json output so numeric strings match
- * fluent-ffmpeg's legacy contract (ADR-07).
- */
+/** Give ffprobe's JSON the types and "N/A" markers fluent-ffmpeg users expect. */
 export function normalizeFfprobeJson(raw: unknown): FfprobeData {
-  const obj = (raw && typeof raw === "object" ? raw : {}) as {
-    streams?: Array<Record<string, unknown>>;
-    format?: Record<string, unknown>;
-    chapters?: Array<Record<string, unknown>>;
+  const data = (raw ?? {}) as { streams?: Json[]; format?: Json; chapters?: Json[] };
+  return {
+    streams: (data.streams ?? []).map((stream) =>
+      convert(
+        stream,
+        stream.codec_type === "video"
+          ? [...OPTIONAL_STREAM_FIELDS, ...OPTIONAL_VIDEO_FIELDS]
+          : OPTIONAL_STREAM_FIELDS
+      )
+    ) as unknown as FfprobeData["streams"],
+    // No "format" key means the caller turned it off with extra arguments.
+    format: (data.format ? convert(data.format, OPTIONAL_FORMAT_FIELDS) : {}) as FfprobeData["format"],
+    chapters: (data.chapters ?? []).map((c) => convert(c, [])) as FfprobeData["chapters"],
   };
-
-  const streams: FfprobeStream[] = Array.isArray(obj.streams)
-    ? obj.streams.map((s) => normalizeRecord<FfprobeStream>(s, NUMERIC_STREAM_FIELDS))
-    : [];
-
-  const format: FfprobeFormat = normalizeRecord<FfprobeFormat>(
-    obj.format,
-    NUMERIC_FORMAT_FIELDS
-  );
-
-  const chapters: FfprobeChapter[] = Array.isArray(obj.chapters)
-    ? obj.chapters.map((c) => normalizeRecord<FfprobeChapter>(c, NUMERIC_CHAPTER_FIELDS))
-    : [];
-
-  return { streams, format, chapters };
 }
 
-function isReadableStream(input: unknown): input is Readable {
-  return Boolean(
-    input && typeof input === "object" && typeof (input as Readable).pipe === "function"
-  );
-}
-
-export async function ffprobeAsync(
+export function ffprobeAsync(
   input: string | Readable,
   options: FfprobeOptions = {}
 ): Promise<FfprobeData> {
-  const bin = resolveFfprobeExecutable(options.ffprobePath);
-  const extraArgs = options.args ?? [];
-  const isStream = isReadableStream(input);
-  const target = isStream ? "pipe:0" : input;
-
-  const args = [
-    "-v",
-    "quiet",
-    "-print_format",
-    "json",
-    "-show_format",
-    "-show_streams",
-    "-show_chapters",
-    ...extraArgs,
-    target,
-  ];
-
   return new Promise<FfprobeData>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(
-        new FfloomError("ffprobe aborted before start", {
-          code: "ABORT_ERR",
-          cause: options.signal.reason,
+    const { signal } = options;
+    const aborted = () =>
+      new FfloomError("ffprobe was aborted", { code: "ABORT_ERR", cause: signal?.reason });
+    if (signal?.aborted) return reject(aborted());
+
+    const stream = typeof input === "string" ? null : input;
+    if (stream && (stream.destroyed || stream.readableEnded)) {
+      return reject(
+        new FfloomError("Input stream error: the stream was already consumed or destroyed", {
+          code: "ERR_INPUT_STREAM",
         })
       );
-      return;
     }
 
-    const child = spawn(bin, args, {
-      windowsHide: true,
-      stdio: [isStream ? "pipe" : "ignore", "pipe", "pipe"],
-    });
+    const bin = resolveFfprobeExecutable(options.ffprobePath);
+    const child = spawn(
+      bin,
+      [
+        ...["-v", "error", "-print_format", "json"],
+        ...["-show_format", "-show_streams", "-show_chapters"],
+        ...(options.args ?? []).map(String),
+        ...["-i", stream ? "pipe:0" : (input as string)],
+      ],
+      { cwd: options.cwd, windowsHide: true, stdio: [stream ? "pipe" : "ignore", "pipe", "pipe"] }
+    );
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
+    let stdout = "";
+    let stderr = "";
+    let failure: FfloomError | null = null;
     let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
 
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      if (options.signal) {
-        options.signal.removeEventListener("abort", onAbort);
-      }
-    };
-
-    const fail = (err: Error) => {
+    const settle = (err: FfloomError | null, data?: FfprobeData) => {
       if (settled) return;
       settled = true;
-      cleanup();
-      reject(err);
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      stream?.off("error", onInputError);
+      if (err) reject(err);
+      else resolve(data!);
+    };
+    /** Stop ffprobe and report `err` once the process is gone. */
+    const stop = (err: FfloomError) => {
+      failure ??= err;
+      child.kill("SIGKILL");
+    };
+    const onAbort = () => stop(aborted());
+    const onInputError = (cause: Error) => {
+      const err = new FfloomError(`Input stream error: ${cause.message}`, {
+        code: "ERR_INPUT_STREAM",
+        cause,
+      });
+      err.inputStreamError = cause;
+      stop(err);
     };
 
-    const onAbort = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore already-exited process.
-      }
-      fail(
-        new FfloomError("ffprobe aborted", {
-          code: "ABORT_ERR",
-          cause: options.signal?.reason,
-        })
-      );
-    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = options.timeout
+      ? setTimeout(
+          () =>
+            stop(
+              new FfloomError(`ffprobe timed out after ${options.timeout}ms`, {
+                code: "ERR_FFPROBE_TIMEOUT",
+              })
+            ),
+          options.timeout
+        )
+      : undefined;
 
-    if (options.signal) {
-      options.signal.addEventListener("abort", onAbort, { once: true });
+    if (stream && child.stdin) {
+      stream.on("error", onInputError);
+      // ffprobe closes stdin as soon as it has read enough. That is not an error.
+      child.stdin.on("error", () => {});
+      child.stdin.on("close", () => {
+        stream.unpipe(child.stdin!);
+        stream.pause();
+      });
+      stream.pipe(child.stdin);
     }
 
-    if (options.timeout && options.timeout > 0) {
-      timer = setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // Ignore already-exited process.
-        }
-        fail(
-          new FfloomError(`ffprobe timed out after ${options.timeout}ms`, {
-            code: "ERR_FFPROBE_TIMEOUT",
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk));
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk));
+    child.on("error", (cause) =>
+      settle(
+        failure ??
+          new FfloomError(`Cannot find ffprobe ("${bin}"): ${cause.message}`, {
+            code: "ERR_FFPROBE_SPAWN",
+            cause,
+          })
+      )
+    );
+    onClosed(child, () => failure !== null, (exitCode, exitSignal) => {
+      if (failure) return settle(failure);
+      if (exitCode !== 0) {
+        const reason = exitSignal
+          ? `ffprobe was killed with signal ${exitSignal}`
+          : `ffprobe exited with code ${exitCode}`;
+        return settle(
+          new FfloomError(stderr.trim() ? `${reason}\n${stderr.trim()}` : reason, {
+            code: "ERR_FFPROBE_EXIT",
+            exitCode,
+            signal: exitSignal,
+            stderr,
           })
         );
-      }, options.timeout);
-    }
-
-    if (isStream && child.stdin) {
-      child.stdin.on("error", (err: NodeJS.ErrnoException) => {
-        // Ignore expected EPIPE/ECONNRESET once ffprobe finishes probing headers.
-        if (err.code !== "EPIPE" && err.code !== "ECONNRESET") {
-          fail(new FfloomError(`ffprobe stdin error: ${err.message}`, { cause: err }));
-        }
-      });
-      input.pipe(child.stdin);
-    }
-
-    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-    child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
-
-    child.on("error", (err) => {
-      fail(
-        new FfloomError(`Cannot spawn ffprobe ("${bin}"): ${err.message}`, {
-          code: "ERR_FFPROBE_SPAWN",
-          cause: err,
-        })
-      );
-    });
-
-    child.on("close", (code, signal) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-
-      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-      const stderr = Buffer.concat(stderrChunks).toString("utf8");
-
-      if (code !== 0) {
-        reject(
-          new FfloomError(
-            `ffprobe exited with code ${code}${stderr ? `: ${stderr.trim()}` : ""}`,
-            {
-              code: "ERR_FFPROBE_EXIT",
-              exitCode: code,
-              signal,
-              stderr,
-            }
-          )
-        );
-        return;
       }
-
+      let data: FfprobeData;
       try {
-        const parsed = JSON.parse(stdout);
-        resolve(normalizeFfprobeJson(parsed));
-      } catch (err) {
-        reject(
+        data = normalizeFfprobeJson(JSON.parse(stdout));
+      } catch (cause) {
+        return settle(
           new FfloomError("Failed to parse ffprobe JSON output", {
             code: "ERR_FFPROBE_PARSE",
             stderr,
-            cause: err,
+            cause,
           })
         );
       }
+      settle(null, data);
     });
   });
 }
 
-export type FfprobeCallback = (err: Error | null, data?: FfprobeData) => void;
+export type FfprobeCallback = (err: any, data: FfprobeData) => void;
+
+/** Run a callback outside the promise chain, so an exception in it is a normal uncaught one. */
+export function toCallback<T>(promise: Promise<T>, callback: (err: any, data: T) => void): void {
+  promise.then(
+    (data) => setImmediate(callback, null, data),
+    (err) => setImmediate(callback, err, undefined as T)
+  );
+}
+
+/** Split fluent-ffmpeg's `([index], [options], callback)` arguments. */
+export function parseProbeArguments(args: unknown[]): {
+  index?: number;
+  options: FfprobeOptions;
+  callback: FfprobeCallback;
+} {
+  const callback = args[args.length - 1];
+  if (typeof callback !== "function") {
+    throw new FfloomError("ffprobe() needs a callback. Use ffprobeAsync() to get a promise.", {
+      code: "ERR_INVALID_ARG",
+    });
+  }
+  const rest = args.slice(0, -1);
+  const index = rest.find((a): a is number => typeof a === "number");
+  const options = rest.find((a) => a !== null && typeof a === "object");
+  return {
+    index,
+    options: Array.isArray(options) ? { args: options } : ((options as FfprobeOptions) ?? {}),
+    callback: callback as FfprobeCallback,
+  };
+}
 
 export function ffprobe(input: string | Readable, callback: FfprobeCallback): void;
 export function ffprobe(
   input: string | Readable,
-  options: FfprobeOptions | string[],
+  options: number | string[] | FfprobeOptions,
   callback: FfprobeCallback
 ): void;
 export function ffprobe(
   input: string | Readable,
-  optionsOrCallback: FfprobeOptions | string[] | FfprobeCallback,
-  maybeCallback?: FfprobeCallback
-): void {
-  let options: FfprobeOptions = {};
-  let callback: FfprobeCallback;
-
-  if (typeof optionsOrCallback === "function") {
-    callback = optionsOrCallback;
-  } else if (Array.isArray(optionsOrCallback)) {
-    options = { args: optionsOrCallback };
-    callback = maybeCallback!;
-  } else {
-    options = optionsOrCallback ?? {};
-    callback = maybeCallback!;
-  }
-
-  ffprobeAsync(input, options).then(
-    (data) => callback(null, data),
-    (err) => callback(err instanceof Error ? err : new Error(String(err)))
+  index: number,
+  options: string[],
+  callback: FfprobeCallback
+): void;
+export function ffprobe(input: string | Readable, ...args: unknown[]): void {
+  const { index, options, callback } = parseProbeArguments(args);
+  toCallback(
+    index
+      ? Promise.reject(new FfloomError("Invalid input index", { code: "ERR_INVALID_ARG" }))
+      : ffprobeAsync(input, options),
+    callback
   );
 }

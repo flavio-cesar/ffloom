@@ -1,153 +1,98 @@
 import type { CodecData, ProgressEvent } from "./types.js";
 
 /**
- * Convert an FFmpeg timemark string ("HH:MM:SS.ms" or seconds) into seconds.
- * Returns null if invalid or N/A.
+ * "HH:MM:SS.ms", "MM:SS", "SS" or a number, in seconds. Returns null when invalid or N/A.
  */
 export function timemarkToSeconds(timemark: string | number): number | null {
   if (typeof timemark === "number") {
     return Number.isFinite(timemark) ? timemark : null;
   }
-  const s = timemark.trim();
-  if (!s || s === "N/A") return null;
+  const match = timemark.trim().match(/^(-)?(?:(?:(\d+):)?(\d+):)?(\d+(?:\.\d*)?|\.\d+)$/);
+  if (!match) return null;
+  const seconds = Number(match[2] ?? 0) * 3600 + Number(match[3] ?? 0) * 60 + Number(match[4]);
+  return match[1] ? -seconds : seconds;
+}
 
-  const negative = s.startsWith("-");
-  const clean = negative ? s.slice(1) : s;
-  const parts = clean.split(":");
-  let secs = 0;
+/**
+ * Parse one FFmpeg status line. Tolerates N/A values and the "KiB" unit of FFmpeg 7+.
+ */
+export function parseProgressLine(line: string, totalSeconds?: number): ProgressEvent | null {
+  // Status lines start with "frame=" (video) or "size=" (audio only). Filters may log "time=" too.
+  if (!/^\s*(frame|L?size)=/.test(line)) return null;
+  const timemark = line.match(/\btime=\s*(\S+)/)?.[1];
+  if (!timemark) return null;
 
-  if (parts.length === 3) {
-    const h = Number(parts[0]);
-    const m = Number(parts[1]);
-    const sec = Number(parts[2]);
-    if (!Number.isFinite(h) || !Number.isFinite(m) || !Number.isFinite(sec)) {
+  const number = (re: RegExp) => {
+    const value = Number(line.match(re)?.[1]);
+    return Number.isFinite(value) ? value : 0;
+  };
+
+  const size = line.match(/size=\s*(\d+)\s*([kKMG]?)i?B?/);
+  const unit = { M: 1024, G: 1024 * 1024 }[size?.[2] ?? ""] ?? 1;
+
+  const event: ProgressEvent = {
+    frames: number(/frame=\s*(\d+)/),
+    currentFps: number(/fps=\s*([\d.]+)/),
+    currentKbps: number(/bitrate=\s*([\d.]+)\s*kbits\/s/),
+    targetSize: size ? Number(size[1]) * unit : 0,
+    timemark,
+  };
+
+  const seconds = timemarkToSeconds(timemark);
+  if (totalSeconds && totalSeconds > 0 && seconds !== null) {
+    event.percent = Math.min(100, Math.max(0, (seconds / totalSeconds) * 100));
+  }
+  return event;
+}
+
+/** Collects what FFmpeg prints about each input before it starts encoding. */
+export class CodecDataParser {
+  private inputs: CodecData[] = [];
+  private inInput = false;
+  private done = false;
+
+  /** Duration of the first input, used as the base for progress percent. */
+  public get durationSeconds(): number | undefined {
+    const seconds = timemarkToSeconds(this.inputs[0]?.duration ?? "");
+    return seconds !== null && seconds > 0 ? seconds : undefined;
+  }
+
+  /** Returns one entry per input, once, when FFmpeg finishes describing them. */
+  public feed(line: string): CodecData[] | null {
+    if (this.done) return null;
+
+    const input = line.match(/^Input #\d+, (\S+),/);
+    if (input) {
+      this.inInput = true;
+      this.inputs.push({
+        format: input[1],
+        audio: "",
+        video: "",
+        duration: "",
+        audio_details: [],
+        video_details: [],
+      });
       return null;
     }
-    secs = h * 3600 + m * 60 + sec;
-  } else if (parts.length === 2) {
-    const m = Number(parts[0]);
-    const sec = Number(parts[1]);
-    if (!Number.isFinite(m) || !Number.isFinite(sec)) return null;
-    secs = m * 60 + sec;
-  } else {
-    const num = Number(clean);
-    if (!Number.isFinite(num)) return null;
-    secs = num;
-  }
-
-  return negative ? -secs : secs;
-}
-
-/**
- * Parse a single FFmpeg stderr status line into a ProgressEvent (ADR-08).
- * Tolerant to N/A values and modern FFmpeg 7-9 formatting (size in KiB/kB).
- */
-export function parseProgressLine(
-  line: string,
-  totalDurationSeconds?: number
-): ProgressEvent | null {
-  if (!line.includes("time=")) {
-    return null;
-  }
-
-  const timeMatch = line.match(/time=\s*([^\s]+)/);
-  if (!timeMatch) return null;
-  const timemark = timeMatch[1];
-
-  const frameMatch = line.match(/frame=\s*(\d+)/);
-  const fpsMatch = line.match(/fps=\s*([\d.]+)/);
-  const sizeMatch = line.match(/(?:L?size)=\s*([\d.]+)\s*(Ki?B|kB|Mi?B|B)?/i);
-  const bitrateMatch = line.match(/bitrate=\s*([\d.]+)\s*kbits\/s/i);
-
-  let targetSize = 0;
-  if (sizeMatch) {
-    const rawSize = Number(sizeMatch[1]);
-    const unit = (sizeMatch[2] || "kB").toLowerCase();
-    if (Number.isFinite(rawSize)) {
-      if (unit === "mib" || unit === "mb") targetSize = Math.round(rawSize * 1024);
-      else if (unit === "b") targetSize = Math.round(rawSize / 1024);
-      else targetSize = Math.round(rawSize);
-    }
-  }
-
-  const frames = frameMatch ? Number(frameMatch[1]) : 0;
-  const currentFps = fpsMatch ? Number(fpsMatch[1]) : 0;
-  const currentKbps = bitrateMatch ? Number(bitrateMatch[1]) : 0;
-
-  let percent: number | undefined;
-  if (totalDurationSeconds && totalDurationSeconds > 0) {
-    const currentSec = timemarkToSeconds(timemark);
-    if (currentSec !== null && currentSec >= 0) {
-      percent = Math.min(100, Math.max(0, (currentSec / totalDurationSeconds) * 100));
-    }
-  }
-
-  return {
-    frames,
-    currentFps,
-    currentKbps,
-    targetSize,
-    timemark,
-    ...(percent !== undefined ? { percent } : {}),
-  };
-}
-
-/**
- * Stateful parser extracting CodecData + total duration from FFmpeg stderr lines.
- */
-export class CodecDataParser {
-  public format = "";
-  public duration = "";
-  public durationSeconds: number | undefined;
-  public video = "";
-  public videoDetails: string[] = [];
-  public audio = "";
-  public audioDetails: string[] = [];
-  public emitted = false;
-
-  public feed(line: string): CodecData | null {
-    if (this.emitted) return null;
-
-    const inputMatch = line.match(/^Input #\d+,\s*([^,]+),\s*from/);
-    if (inputMatch && !this.format) {
-      this.format = inputMatch[1].trim();
+    if (/^Output #\d+/.test(line)) this.inInput = false;
+    if (/^Stream mapping:|^Press (\[q\]|ctrl-c) to stop/.test(line)) {
+      this.done = true;
+      return this.inputs;
     }
 
-    const durMatch = line.match(/Duration:\s*([^\s,]+)/);
-    if (durMatch && !this.duration) {
-      this.duration = durMatch[1].trim();
-      const secs = timemarkToSeconds(this.duration);
-      if (secs !== null && secs > 0) {
-        this.durationSeconds = secs;
+    const current = this.inputs[this.inputs.length - 1];
+    if (this.inInput && current) {
+      const duration = line.match(/^\s*Duration: ([^,]+)/);
+      const stream = line.match(/^\s*Stream #.*?: (Audio|Video): (.*)$/);
+      if (duration) {
+        current.duration = duration[1];
+      } else if (stream) {
+        const details = stream[2].split(", ");
+        const kind = stream[1] === "Audio" ? "audio" : "video";
+        current[kind] = details[0];
+        current[`${kind}_details`] = details;
       }
     }
-
-    const videoMatch = line.match(/Stream #\d+:\d+.*Video:\s*(.+)$/);
-    if (videoMatch && !this.video) {
-      const details = videoMatch[1].split(",").map((s) => s.trim());
-      this.video = details[0] || "";
-      this.videoDetails = details;
-    }
-
-    const audioMatch = line.match(/Stream #\d+:\d+.*Audio:\s*(.+)$/);
-    if (audioMatch && !this.audio) {
-      const details = audioMatch[1].split(",").map((s) => s.trim());
-      this.audio = details[0] || "";
-      this.audioDetails = details;
-    }
-
-    if (/^Output #\d+|^Stream mapping:|^Press \[q\]/.test(line.trim())) {
-      this.emitted = true;
-      return {
-        format: this.format,
-        audio: this.audio,
-        video: this.video,
-        duration: this.duration,
-        audio_details: this.audioDetails,
-        video_details: this.videoDetails,
-      };
-    }
-
     return null;
   }
 }

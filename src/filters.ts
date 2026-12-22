@@ -1,48 +1,50 @@
 import type { FilterSpec, FilterSpecObject } from "./types.js";
 
-function formatOptionValue(val: string | number | boolean): string {
-  const str = String(val);
-  // Quote values containing FFmpeg filter separators or whitespace if not already quoted.
-  if (/[ :,;[\]'\\]/.test(str) && !(str.startsWith("'") && str.endsWith("'"))) {
-    return `'${str.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
-  }
-  return str;
+/** `out` and `[out]` both mean the link label `[out]`. */
+export function linkLabel(name: string): string {
+  return `[${name.replace(/^\[/, "").replace(/\]$/, "")}]`;
 }
 
-function formatFilterObject(spec: FilterSpecObject): string {
-  let expr = spec.filter;
-
-  if (spec.options !== undefined) {
-    if (Array.isArray(spec.options)) {
-      expr += `=${spec.options.map((v) => formatOptionValue(v)).join(":")}`;
-    } else if (typeof spec.options === "object" && spec.options !== null) {
-      const pairs = Object.entries(spec.options).map(
-        ([k, v]) => `${k}=${formatOptionValue(v)}`
-      );
-      if (pairs.length > 0) {
-        expr += `=${pairs.join(":")}`;
-      }
-    } else {
-      expr += `=${formatOptionValue(spec.options)}`;
-    }
-  }
-
-  const wrapLabel = (lbl: string) =>
-    lbl.startsWith("[") && lbl.endsWith("]") ? lbl : `[${lbl}]`;
-
-  const inputs = spec.inputs
-    ? (Array.isArray(spec.inputs) ? spec.inputs : [spec.inputs]).map(wrapLabel).join("")
-    : "";
-  const outputs = spec.outputs
-    ? (Array.isArray(spec.outputs) ? spec.outputs : [spec.outputs]).map(wrapLabel).join("")
-    : "";
-
-  return `${inputs}${expr}${outputs}`;
+/**
+ * Argument for `-map`. Link labels are wrapped in brackets, as fluent-ffmpeg does.
+ * Stream specifiers ("0:v", "1:a:0?", "-0:s", "0") must reach FFmpeg untouched.
+ */
+export function mapArgument(spec: string): string {
+  return /^-?\d+(:|\?|$)/.test(spec) ? spec : linkLabel(spec);
 }
 
-export function normalizeFilters(input: FilterSpec | FilterSpec[]): string[] {
-  const list = Array.isArray(input) ? input : [input];
-  return list.map((item) =>
-    typeof item === "string" ? item : formatFilterObject(item)
+function optionValue(value: unknown): string {
+  const text = String(value);
+  if (typeof value !== "string" || /^'.*'$/s.test(text)) return text;
+  // Same rule as fluent-ffmpeg: a comma would end the filter, so quote the value.
+  // Everything else is passed as is, because callers already escape it by hand.
+  if (text.includes(",")) return `'${text}'`;
+  // Characters that would break the graph, quoted only when no escaping is present.
+  if (/[;[\]]/.test(text) && !/['\\]/.test(text)) return `'${text}'`;
+  return text;
+}
+
+function filterObjectToString(spec: FilterSpecObject): string {
+  const labels = (list?: string | string[]) =>
+    list ? (Array.isArray(list) ? list : [list]).map(linkLabel).join("") : "";
+
+  let options = "";
+  if (Array.isArray(spec.options)) {
+    options = spec.options.map(optionValue).join(":");
+  } else if (spec.options !== null && typeof spec.options === "object") {
+    options = Object.entries(spec.options)
+      .map(([key, value]) => `${key}=${optionValue(value)}`)
+      .join(":");
+  } else if (spec.options !== undefined && spec.options !== null) {
+    // A plain string is already a complete option list ("640:480", "w=640:h=480").
+    options = String(spec.options);
+  }
+
+  return `${labels(spec.inputs)}${spec.filter}${options ? `=${options}` : ""}${labels(spec.outputs)}`;
+}
+
+export function normalizeFilters(filters: FilterSpec | FilterSpec[]): string[] {
+  return (Array.isArray(filters) ? filters : [filters]).map((item) =>
+    typeof item === "string" ? item : filterObjectToString(item)
   );
 }

@@ -5,33 +5,75 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos:
+        description: "Also run on macOS (10x the minutes in a private repository)"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+env:
+  BUILDS: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45
+
 jobs:
-  test:
+  linux:
+    name: Node ${{ matrix.node }}, FFmpeg ${{ matrix.ffmpeg }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
-        node: [18, 22]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { node: 18, ffmpeg: "6.1" } # The one Ubuntu 24.04 ships
+          - { node: 22, ffmpeg: "8.1" }
+          - { node: 24, ffmpeg: "9.1" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - name: Install FFmpeg on Ubuntu
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
-      - name: Install FFmpeg on macOS
-        if: runner.os == 'macOS'
-        run: brew install ffmpeg
-      - name: Verify FFmpeg on Windows
-        if: runner.os == 'Windows'
-        run: choco install ffmpeg -y --no-progress
-      - run: npm ci
-      - run: npm run typecheck
+      - if: ${{ matrix.ffmpeg == '6.1' }}
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends ffmpeg
+      - if: ${{ matrix.ffmpeg != '6.1' }}
+        env:
+          VERSION: ${{ matrix.ffmpeg }}
+        run: |
+          FILE=$(curl -sSfL "$BUILDS/checksums.sha256" | grep -oE "ffmpeg-n$VERSION[^ ]*-linux64-gpl-$VERSION\.tar\.xz")
+          mkdir -p ~/ffmpeg && curl -sSfL "$BUILDS/$FILE" | tar -xJ --strip-components=1 -C ~/ffmpeg
+          echo "$HOME/ffmpeg/bin" >> "$GITHUB_PATH"
+      - run: ffmpeg -version | head -1
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # A Chocolatey install runs FFmpeg through a launcher, which is a case worth testing.
+      - run: choco install ffmpeg -y --no-progress
+      - run: ffmpeg -version | Select-Object -First 1
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm test
+
+  macos:
+    if: ${{ inputs.macos }}
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: brew install --quiet ffmpeg
+      - run: ffmpeg -version | head -1
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
       - run: npm test

@@ -1,165 +1,134 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import ffloom, {
-  FfmpegCommand,
-  NotSupportedError,
-  normalizeFfprobeJson,
-  parseProgressLine,
-  timemarkToSeconds,
-  setFfmpegPath,
-  getConfiguredFfmpegPath,
-} from "../dist/esm/index.js";
+import ffmpeg, { FfmpegCommand, NotSupportedError, setFfmpegPath, timemarkToSeconds } from "../dist/esm/index.js";
 
 const require = createRequire(import.meta.url);
-const ffloomCjs = require("../dist/cjs/index.cjs");
+const cjs = require("../dist/cjs/index.js");
+const { LineRing } = require("../dist/cjs/lines.js");
+const { CodecDataParser, parseProgressLine } = require("../dist/cjs/progress.js");
+const { normalizeFfprobeJson } = require("../dist/cjs/ffprobe.js");
+const args = (cmd) => cmd.output("o.mp4").getArgs().slice(cmd.getArgs().indexOf("-y") + 1, -1);
 
-test("ADR-05: FfmpegCommand is never thenable and factory works in ESM and CJS", () => {
-  const cmd = ffloom("input.mp4");
-  assert.ok(cmd instanceof FfmpegCommand);
-  assert.equal("then" in cmd, false);
-  assert.equal(typeof cmd.run, "function");
-  assert.equal(typeof cmd.runAsync, "function");
-  assert.equal(typeof cmd.saveAsync, "function");
-
-  const cjsCmd = ffloomCjs("input.mp4");
-  assert.equal(typeof cjsCmd.getArgs, "function");
-  assert.equal("then" in cjsCmd, false);
+test("ESM and CommonJS are the same library", () => {
+  assert.equal(ffmpeg, cjs);
+  assert.equal(cjs.default, cjs);
+  const command = new ffmpeg("in.mp4");
+  assert.ok(command instanceof ffmpeg && command instanceof FfmpegCommand);
+  assert.ok(cjs("in.mp4") instanceof FfmpegCommand);
+  ffmpeg.prototype.custom = () => "mine";
+  assert.equal(ffmpeg().custom(), "mine");
+  delete ffmpeg.prototype.custom;
 });
 
-test("ADR-10: ESM and CJS share global path state via Symbol.for (no dual package hazard)", () => {
-  try {
-    setFfmpegPath("/custom/esm/ffmpeg");
-    assert.equal(ffloomCjs.getConfiguredFfmpegPath(), "/custom/esm/ffmpeg");
+test("a command is never a thenable", async () => {
+  assert.equal("then" in ffmpeg("in.mp4"), false);
+  assert.ok((await (async () => ffmpeg("in.mp4"))()) instanceof FfmpegCommand);
+});
 
-    ffloomCjs.setFfmpegPath("/custom/cjs/ffmpeg");
-    assert.equal(getConfiguredFfmpegPath(), "/custom/cjs/ffmpeg");
+test("setFfmpegPath: global, per command and reset", () => {
+  try {
+    setFfmpegPath("/global/ffmpeg");
+    assert.equal(cjs.getConfiguredFfmpegPath(), "/global/ffmpeg");
+    const own = ffmpeg("in.mp4", { ffmpegPath: "/own/ffmpeg" });
+    assert.equal(own.options.ffmpegPath, "/own/ffmpeg");
+    // fluent-ffmpeg shares the path set on any command.
+    ffmpeg().setFfmpegPath("/shared/ffmpeg");
+    assert.equal(ffmpeg.resolveFfmpegExecutable(), "/shared/ffmpeg");
   } finally {
     setFfmpegPath(null);
   }
 });
 
-test("getArgs builds deterministic CLI flags for core 80/20 methods", () => {
-  const args = ffloom("in.mp4")
-    .inputFormat("mp4")
-    .seekInput(2)
-    .videoCodec("libx264")
-    .videoBitrate(2500)
-    .fps(30)
-    .size("1280x720")
-    .autopad("black")
-    .videoFilters("eq=brightness=0.05")
-    .audioCodec("aac")
-    .audioBitrate("192k")
-    .audioChannels(2)
-    .audioFrequency(48000)
-    .duration(10)
-    .outputOptions(["-movflags", "+faststart"])
-    .output("out.mp4")
-    .getArgs();
-
-  assert.deepEqual(args, [
-    "-f", "mp4",
-    "-ss", "2",
-    "-i", "in.mp4",
-    "-vf", "scale=w=1280:h=720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,eq=brightness=0.05",
-    "-c:v", "libx264",
-    "-b:v", "2500k",
-    "-r", "30",
-    "-c:a", "aac",
-    "-b:a", "192k",
-    "-ac", "2",
-    "-ar", "48000",
-    "-t", "10",
-    "-movflags", "+faststart",
-    "-y", "out.mp4",
-  ]);
+test("differences from fluent-ffmpeg that fix a command it would break", () => {
+  // Values with spaces stay whole. fluent-ffmpeg cuts "title=My Movie" in two.
+  assert.deepEqual(args(ffmpeg("i").outputOptions(["-metadata", "title=My Movie"])), ["-metadata", "title=My Movie"]);
+  // fluent-ffmpeg passes this one as a single, invalid argument.
+  assert.deepEqual(args(ffmpeg("i").outputOptions("-metadata title=A B C")), ["-metadata", "title=A B C"]);
+  // "1.5M" became "1.5Mk".
+  assert.deepEqual(args(ffmpeg("i").videoBitrate("1.5M")), ["-b:v", "1.5M"]);
+  // Stream specifiers became link labels: "[0:v]".
+  assert.deepEqual(args(ffmpeg("i").map("0:v").map("1:a:0?").map("-0:s").map("0")).filter((a) => a !== "-map"), ["0:v", "1:a:0?", "-0:s", "0"]);
+  // Characters that end a filter are quoted, unless the caller already escaped them.
+  assert.deepEqual(args(ffmpeg("i").videoFilters({ filter: "x", options: { a: "1;2", b: "\\[3", c: "'4,5'" } })), ["-vf", "x=a='1;2':b=\\[3:c='4,5'"]);
 });
 
-test("complexFilter supports object and string specs with output mapping", () => {
-  const args = ffloom("a.mp4")
-    .addInput("b.mp4")
-    .complexFilter(
-      [
-        { filter: "scale", options: { w: 640, h: -2 }, inputs: "0:v", outputs: "v0" },
-        { filter: "overlay", options: { x: 10, y: 20 }, inputs: ["v0", "1:v"], outputs: "outv" },
-      ],
-      "outv"
-    )
-    .output("merged.mp4")
-    .getArgs();
-
-  assert.ok(args.includes("-filter_complex"));
-  const idx = args.indexOf("-filter_complex");
-  assert.equal(args[idx + 1], "[0:v]scale=w=640:h=-2[v0];[v0][1:v]overlay=x=10:y=20[outv]");
-  assert.equal(args[idx + 2], "-map");
-  assert.equal(args[idx + 3], "[outv]");
+test("mistakes throw at the call that is wrong", () => {
+  assert.throws(() => ffmpeg("i").size("big"), /Invalid size specified: big/);
+  assert.throws(() => ffmpeg("i").aspect("wide"), /Invalid aspect ratio: wide/);
+  assert.throws(() => ffmpeg("i").output(""), /Invalid output/);
+  assert.throws(() => ffmpeg().inputOptions("-re"), /No input specified/);
+  const { PassThrough } = require("node:stream");
+  assert.throws(() => ffmpeg(new PassThrough()).input(new PassThrough()), /Only one input stream/);
+  assert.throws(() => ffmpeg("i").output(new PassThrough()).output(new PassThrough()), /Only one output stream/);
 });
 
-test("ADR-07: normalizeFfprobeJson coerces numeric strings while preserving N/A", () => {
-  const normalized = normalizeFfprobeJson({
-    format: {
-      filename: "clip.mp4",
-      nb_streams: 2,
-      duration: "12.345000",
-      size: "1048576",
-      bit_rate: "N/A",
-    },
-    streams: [
-      {
-        index: 0,
-        codec_type: "video",
-        codec_name: "h264",
-        width: 1920,
-        height: 1080,
-        duration: "12.345",
-        bit_rate: "2500000",
-        nb_frames: "370",
-      },
-      {
-        index: 1,
-        codec_type: "audio",
-        sample_rate: "48000",
-        channels: 2,
-      },
-    ],
-    chapters: [{ id: 0, start_time: "0.000", end_time: "5.000" }],
+test("what was left out says what to do instead", () => {
+  for (const call of [
+    () => ffmpeg("i").flvmeta(),
+    () => ffmpeg("i").updateFlvMetadata(),
+    () => ffmpeg("i").preset("divx"),
+    () => ffmpeg.setFlvtoolPath("x"),
+  ]) {
+    assert.throws(call, (e) => e instanceof NotSupportedError && e.code === "ERR_NOT_SUPPORTED" && e.alternative.length > 20);
+  }
+});
+
+test("a clone after output() starts with a blank output", () => {
+  const copy = ffmpeg("in.mp4").inputOptions("-re").size("50%").output("x.mp4").clone();
+  assert.deepEqual(copy.output("y.mp4").getArgs(), ["-re", "-i", "in.mp4", "-y", "y.mp4"]);
+});
+
+test("timemarkToSeconds", () => {
+  for (const [mark, seconds] of [["00:01:30.50", 90.5], ["1:30", 90], ["12.5", 12.5], [7, 7], ["-00:00:01.0", -1], ["N/A", null], ["abc", null]]) {
+    assert.equal(timemarkToSeconds(mark), seconds, String(mark));
+  }
+});
+
+test("progress lines of FFmpeg 6 to 9", () => {
+  const line = "frame=  150 fps= 60 q=28.0 size=     256KiB time=00:00:05.00 bitrate= 419.4kbits/s speed=2.0x elapsed=0:00:02.50";
+  assert.deepEqual(parseProgressLine(line, 10), {
+    frames: 150, currentFps: 60, currentKbps: 419.4, targetSize: 256, timemark: "00:00:05.00", percent: 50,
   });
-
-  assert.equal(normalized.format.duration, 12.345);
-  assert.equal(normalized.format.size, 1048576);
-  assert.equal(normalized.format.bit_rate, "N/A");
-  assert.equal(normalized.streams[0].bit_rate, 2500000);
-  assert.equal(normalized.streams[0].nb_frames, 370);
-  assert.equal(normalized.streams[1].sample_rate, 48000);
-  assert.equal(normalized.chapters[0].end_time, 5);
+  const na = parseProgressLine("size=N/A time=N/A bitrate=N/A speed=N/A", 10);
+  assert.deepEqual([na.targetSize, na.currentKbps, na.percent], [0, 0, undefined]);
+  assert.equal(parseProgressLine("[Parsed_x] pts_time=3 time=00:00:01"), null);
 });
 
-test("ADR-08: parseProgressLine handles modern KiB, N/A bitrate, and calculates percent", () => {
-  assert.equal(timemarkToSeconds("00:01:30.50"), 90.5);
-  assert.equal(timemarkToSeconds("N/A"), null);
-
-  const prog = parseProgressLine(
-    "frame=  150 fps= 60.0 q=28.0 size=     256KiB time=00:00:05.00 bitrate=N/A speed=2.0x",
-    10
-  );
-  assert.ok(prog);
-  assert.equal(prog.frames, 150);
-  assert.equal(prog.currentFps, 60);
-  assert.equal(prog.targetSize, 256);
-  assert.equal(prog.currentKbps, 0);
-  assert.equal(prog.timemark, "00:00:05.00");
-  assert.equal(prog.percent, 50);
+test("codec data: audio and video of the inputs only", () => {
+  const parser = new CodecDataParser();
+  const lines = `Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'a.mp4':
+  Duration: 00:00:02.00, start: 0.000000, bitrate: 100 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 64x48
+  Stream #0:1[0x2](und): Audio: aac (LC), 48000 Hz, stereo
+Stream mapping:
+Output #0, avi, to 'b.avi':`.split("\n");
+  const [data] = lines.map((l) => parser.feed(l)).filter(Boolean);
+  assert.equal(parser.durationSeconds, 2);
+  assert.deepEqual(data, [{
+    format: "mov,mp4,m4a,3gp,3g2,mj2", duration: "00:00:02.00",
+    video: "h264 (High)", video_details: ["h264 (High)", "yuv420p", "64x48"],
+    audio: "aac (LC)", audio_details: ["aac (LC)", "48000 Hz", "stereo"],
+  }]);
 });
 
-test("v0.1 frozen matrix throws NotSupportedError for legacy/out-of-scope methods", () => {
-  const cmd = ffloom("in.mp4");
-  assert.throws(() => cmd.flvmeta(), NotSupportedError);
-  assert.throws(() => cmd.renice(), NotSupportedError);
-  assert.throws(() => cmd.preset("divx"), NotSupportedError);
-  assert.throws(() => cmd.mergeToFile(), NotSupportedError);
+test("output lines: any line ending, split anywhere, and a limit", () => {
+  const seen = [];
+  const ring = new LineRing(2, (l) => seen.push(l));
+  for (const chunk of ["a\r", "\nb", "\n", "p1\rp2\r", "end"]) ring.append(chunk);
+  assert.deepEqual(seen, ["a", "b", "p1", "p2"]); // Progress is reported without waiting.
+  ring.close();
+  assert.equal(String(ring), "p2\nend");
+});
 
-  // Function presets remain supported
-  cmd.preset((c) => c.videoCodec("libx264"));
-  assert.ok(cmd.output("out.mp4").getArgs().includes("libx264"));
+test("ffprobe JSON gets fluent-ffmpeg's numbers and N/A", () => {
+  const { format, streams, chapters } = normalizeFfprobeJson({
+    format: { duration: "12.345000", size: "1048576", tags: { track: "3" } },
+    streams: [{ index: 0, codec_type: "audio", sample_rate: "48000", id: "0x1", profile: "LC" }],
+    chapters: [{ id: 0, start_time: "0.000" }],
+  });
+  assert.deepEqual([format.duration, format.size, format.bit_rate, format.tags.track], [12.345, 1048576, "N/A", "3"]);
+  assert.deepEqual([streams[0].sample_rate, streams[0].id, streams[0].nb_frames], [48000, "0x1", "N/A"]);
+  assert.equal(chapters[0].start_time, 0);
+  assert.deepEqual(normalizeFfprobeJson({}), { streams: [], format: {}, chapters: [] });
 });

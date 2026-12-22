@@ -11,32 +11,54 @@ export interface FfmpegLogger {
 }
 
 export interface FfmpegCommandOptions {
+  /** First input, same as passing it to `ffmpeg(input)`. */
+  source?: FfmpegInput;
   logger?: FfmpegLogger;
+  /** Kill ffmpeg after this many seconds. */
   timeout?: number;
+  /** How many output lines to keep for the "end" and "error" events. 0 keeps all. Default: 100. */
   stdoutLines?: number;
   cwd?: string;
+  /** Process priority from -20 (highest) to 19 (lowest). */
+  niceness?: number;
+  /** Alias of `niceness`. */
+  priority?: number;
+  /** Binary used by this command only. */
   ffmpegPath?: string;
+  /** Binary used by this command only. */
   ffprobePath?: string;
-  /** Optional known input duration in seconds for progress percent on streams. */
+  /** Input duration in seconds, for progress percent when FFmpeg cannot tell it (streams). */
   inputDuration?: number;
-  /** Graceful kill timeout in ms after sending 'q' to stdin. Default: 3000. */
+  /** How long `.kill("SIGTERM")` waits, in ms, before forcing the process to stop. Default: 3000. */
   killTimeout?: number;
+}
+
+export interface PipeOptions {
+  /** Whether to end the writable when ffmpeg finishes. Default: true. */
+  end?: boolean;
 }
 
 export interface RunAsyncOptions {
   signal?: AbortSignal;
 }
 
+export interface RunResult {
+  stdout: string;
+  stderr: string;
+}
+
 export interface FfprobeOptions {
   signal?: AbortSignal;
   timeout?: number;
   ffprobePath?: string;
+  /** Extra ffprobe arguments. */
   args?: string[];
+  cwd?: string;
 }
 
 export interface FilterSpecObject {
   filter: string;
-  options?: string | number | Record<string, string | number | boolean> | Array<string | number>;
+  options?: string | number | Array<string | number> | Record<string, unknown>;
   inputs?: string | string[];
   outputs?: string | string[];
 }
@@ -61,40 +83,42 @@ export interface ProgressEvent {
   percent?: number;
 }
 
+/** Missing numeric values are the string "N/A", as in fluent-ffmpeg. */
 export interface FfprobeStream {
+  // The keys depend on the codec and on the FFmpeg release.
+  [key: string]: any;
   index: number;
   codec_name?: string;
   codec_long_name?: string;
   codec_type?: string;
   width?: number;
   height?: number;
-  coded_width?: number;
-  coded_height?: number;
-  sample_rate?: number | string;
+  pix_fmt?: string;
+  sample_rate?: number;
   channels?: number;
   channel_layout?: string;
-  duration?: number | string;
-  bit_rate?: number | string;
-  nb_frames?: number | string;
   r_frame_rate?: string;
   avg_frame_rate?: string;
-  tags?: Record<string, string>;
-  [key: string]: unknown;
+  duration?: string;
+  bit_rate?: string;
+  nb_frames?: string;
+  disposition?: Record<string, number>;
+  tags?: Record<string, string | number>;
 }
 
 export interface FfprobeFormat {
+  [key: string]: any;
   filename?: string;
   nb_streams?: number;
   nb_programs?: number;
   format_name?: string;
   format_long_name?: string;
-  start_time?: number | string;
-  duration?: number | string;
-  size?: number | string;
-  bit_rate?: number | string;
+  start_time?: number;
+  duration?: number;
+  size?: number;
+  bit_rate?: number;
   probe_score?: number;
-  tags?: Record<string, string>;
-  [key: string]: unknown;
+  tags?: Record<string, string | number>;
 }
 
 export interface FfprobeChapter {
@@ -105,7 +129,7 @@ export interface FfprobeChapter {
   end?: number;
   end_time?: number | string;
   tags?: Record<string, string>;
-  [key: string]: unknown;
+  [key: string]: any;
 }
 
 export interface FfprobeData {
@@ -115,10 +139,55 @@ export interface FfprobeData {
 }
 
 export interface ScreenshotsConfig {
+  /** Take this many screenshots, evenly spaced. Ignored when timemarks are given. */
   count?: number;
+  /** Seconds, "[[hh:]mm:]ss[.xxx]" or a percentage of the duration ("50%"). */
   timemarks?: Array<number | string>;
+  /** Alias of `timemarks`. */
   timestamps?: Array<number | string>;
   folder?: string;
+  /** Tokens: %s, %w, %h, %r, %f, %b, %i, %000i. Default: "tn.png". */
   filename?: string;
   size?: string;
+  /** Accepted for compatibility. fluent-ffmpeg 2.1.3 ignores it too. */
+  fastSeek?: boolean;
 }
+
+export interface Filter {
+  description: string;
+  input: string;
+  multipleInputs: boolean;
+  output: string;
+  multipleOutputs: boolean;
+}
+
+export interface Codec {
+  type: string;
+  description: string;
+  canDecode: boolean;
+  canEncode: boolean;
+  intraFrameOnly?: boolean;
+  isLossy?: boolean;
+  isLossless?: boolean;
+}
+
+export interface Encoder {
+  type: string;
+  description: string;
+  frameMT: boolean;
+  sliceMT: boolean;
+  experimental: boolean;
+  drawHorizBand: boolean;
+  directRendering: boolean;
+}
+
+export interface Format {
+  description: string;
+  canDemux: boolean;
+  canMux: boolean;
+}
+
+export type Filters = Record<string, Filter>;
+export type Codecs = Record<string, Codec>;
+export type Encoders = Record<string, Encoder>;
+export type Formats = Record<string, Format>;

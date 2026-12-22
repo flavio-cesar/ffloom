@@ -1,84 +1,87 @@
+import { FfloomError } from "./errors.js";
+import type { FilterSpecObject } from "./types.js";
+
 export interface SizeState {
   size?: string;
-  aspect?: string | number;
-  autopad?: boolean;
-  padColor?: string;
+  aspect?: number;
+  /** Padding color, or false when padding was turned off. */
+  pad?: string | false;
 }
 
-function parseAspectRatio(aspect: string | number): string {
-  if (typeof aspect === "number") {
-    return String(aspect);
-  }
-  const s = aspect.trim();
-  const ratioMatch = s.match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
-  if (ratioMatch) {
-    return `(${ratioMatch[1]}/${ratioMatch[2]})`;
-  }
-  return s;
+const even = (n: number) => Math.round(n / 2) * 2;
+
+export function parseAspect(aspect: string | number): number {
+  const direct = Number(aspect);
+  if (!Number.isNaN(direct)) return direct;
+  const ratio = String(aspect).match(/^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/);
+  if (ratio) return Number(ratio[1]) / Number(ratio[2]);
+  throw new FfloomError(`Invalid aspect ratio: ${aspect}`, { code: "ERR_INVALID_ARG" });
 }
 
-/**
- * Translate fluent-ffmpeg .size(), .aspect(), and .autopad() options into
- * deterministic FFmpeg scale/pad video filters.
- */
-export function buildSizeFilters(state: SizeState): string[] {
-  if (!state.size) return [];
+function scaleAndPad(w: number, h: number, aspect: number, color: string): FilterSpecObject[] {
+  return [
+    {
+      filter: "scale",
+      options: {
+        w: `if(gt(a,${aspect}),${w},trunc(${h}*a/2)*2)`,
+        h: `if(lt(a,${aspect}),${h},trunc(${w}/a/2)*2)`,
+      },
+    },
+    {
+      filter: "pad",
+      options: {
+        w,
+        h,
+        x: `if(gt(a,${aspect}),0,(${w}-iw)/2)`,
+        y: `if(lt(a,${aspect}),0,(${h}-ih)/2)`,
+        color,
+      },
+    },
+  ];
+}
 
-  const s = state.size.trim();
-  const filters: string[] = [];
+/** Turn .size(), .aspect() and .autopad() into the scale/pad filters fluent-ffmpeg produces. */
+export function buildSizeFilters(state: SizeState): FilterSpecObject[] {
+  if (state.size === undefined) return [];
+  const size = String(state.size).trim();
 
-  // Percentage scaling: "50%"
-  const pctMatch = s.match(/^(\d+(?:\.\d+)?)%$/);
-  if (pctMatch) {
-    const factor = Number(pctMatch[1]) / 100;
-    filters.push(`scale=trunc(iw*${factor}/2)*2:trunc(ih*${factor}/2)*2`);
-    return filters;
+  const percent = size.match(/^(\d+(?:\.\d+)?)%$/);
+  if (percent) {
+    const ratio = Number(percent[1]) / 100;
+    return [
+      { filter: "scale", options: { w: `trunc(iw*${ratio}/2)*2`, h: `trunc(ih*${ratio}/2)*2` } },
+    ];
   }
 
-  // Fixed width, auto height: "640x?"
-  const widthAutoMatch = s.match(/^(\d+)x\?$/i);
-  if (widthAutoMatch) {
-    const w = Number(widthAutoMatch[1]);
-    if (state.aspect) {
-      const ar = parseAspectRatio(state.aspect);
-      filters.push(`scale=${w}:trunc(${w}/${ar}/2)*2`);
-    } else {
-      filters.push(`scale=${w}:-2`);
-    }
-    return filters;
+  const parts = size.match(/^(\d+|\?)x(\d+|\?)$/i);
+  if (!parts || (parts[1] === "?" && parts[2] === "?")) {
+    throw new FfloomError(`Invalid size specified: ${state.size}`, { code: "ERR_INVALID_ARG" });
   }
 
-  // Auto width, fixed height: "?x720"
-  const heightAutoMatch = s.match(/^\?x(\d+)$/i);
-  if (heightAutoMatch) {
-    const h = Number(heightAutoMatch[1]);
-    if (state.aspect) {
-      const ar = parseAspectRatio(state.aspect);
-      filters.push(`scale=trunc(${h}*${ar}/2)*2:${h}`);
-    } else {
-      filters.push(`scale=-2:${h}`);
-    }
-    return filters;
+  let width = parts[1] === "?" ? undefined : even(Number(parts[1]));
+  let height = parts[2] === "?" ? undefined : even(Number(parts[2]));
+  let aspect: number;
+
+  if (width !== undefined && height !== undefined) {
+    aspect = width / height;
+  } else if (state.aspect !== undefined) {
+    aspect = state.aspect;
+    width ??= even(Math.round(Number(parts[2]) * aspect));
+    height ??= even(Math.round(Number(parts[1]) / aspect));
+  } else {
+    // Keep the input aspect ratio. There is nothing to pad in this case.
+    return [
+      {
+        filter: "scale",
+        options:
+          width !== undefined
+            ? { w: width, h: "trunc(ow/a/2)*2" }
+            : { w: "trunc(oh*a/2)*2", h: height! },
+      },
+    ];
   }
 
-  // Exact dimensions: "1280x720"
-  const exactMatch = s.match(/^(\d+)x(\d+)$/i);
-  if (exactMatch) {
-    const w = Number(exactMatch[1]);
-    const h = Number(exactMatch[2]);
-    if (state.autopad) {
-      const color = state.padColor || "black";
-      filters.push(
-        `scale=w=${w}:h=${h}:force_original_aspect_ratio=decrease`,
-        `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:${color}`
-      );
-    } else {
-      filters.push(`scale=${w}:${h}`);
-    }
-    return filters;
-  }
-
-  throw new Error(
-    `Invalid size specification "${state.size}". Expected "WxH", "Wx?", "?xH", or "N%".`
-  );
+  return state.pad
+    ? scaleAndPad(width!, height!, aspect, state.pad)
+    : [{ filter: "scale", options: { w: width!, h: height! } }];
 }

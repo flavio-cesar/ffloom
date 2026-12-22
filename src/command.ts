@@ -1,774 +1,804 @@
-import { EventEmitter } from "node:events";
 import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
-import path from "node:path";
+import os from "node:os";
 import { PassThrough, type Readable, type Writable } from "node:stream";
-import { buildProcessError, FfloomError, NotSupportedError } from "./errors.js";
-import { normalizeFilters } from "./filters.js";
-import { ffprobe as ffprobeCb, ffprobeAsync, type FfprobeCallback } from "./ffprobe.js";
-import { CodecDataParser, parseProgressLine, timemarkToSeconds } from "./progress.js";
-import { resolveFfmpegExecutable } from "./state.js";
-import { buildSizeFilters, type SizeState } from "./videosize.js";
+import { applyAliases, type AliasMethods } from "./aliases.js";
+import { getCodecs, getEncoders, getFilters, getFormats } from "./capabilities.js";
+import { onClosed } from "./child.js";
+import { exitError, FfloomError, killedError, NotSupportedError } from "./errors.js";
+import { ffprobeAsync, parseProbeArguments, toCallback, type FfprobeCallback } from "./ffprobe.js";
+import { mapArgument, normalizeFilters } from "./filters.js";
+import { LineRing } from "./lines.js";
+import { CodecDataParser, parseProgressLine } from "./progress.js";
+import { prepareScreenshots, readConfig } from "./screenshots.js";
+import { resolveFfmpegExecutable, setFfmpegPath, setFfprobePath } from "./state.js";
 import type {
+  CodecData,
+  Codecs,
+  Encoders,
   FfmpegCommandOptions,
   FfmpegInput,
+  FfmpegLogger,
   FfmpegOutput,
   FfprobeData,
   FfprobeOptions,
+  Filters,
   FilterSpec,
+  Formats,
+  PipeOptions,
+  ProgressEvent,
   RunAsyncOptions,
+  RunResult,
   ScreenshotsConfig,
 } from "./types.js";
+import { buildSizeFilters, parseAspect, type SizeState } from "./videosize.js";
 
 interface InputEntry {
   source: FfmpegInput;
-  isStream: boolean;
   options: string[];
 }
 
 interface OutputEntry {
   target?: FfmpegOutput;
-  isStream: boolean;
-  options: string[];
+  pipeOptions: PipeOptions;
+  audio: string[];
   audioFilters: string[];
+  video: string[];
   videoFilters: string[];
-  sizeState: SizeState;
-  noVideo: boolean;
-  noAudio: boolean;
+  size: SizeState;
+  options: string[];
 }
 
-function isReadable(val: unknown): val is Readable {
-  return Boolean(val && typeof val === "object" && typeof (val as Readable).pipe === "function");
+/** One call to .run(). */
+interface Job {
+  proc?: ChildProcess;
+  /** Why we stopped the process. It is reported once the process is gone. */
+  failure?: FfloomError;
+  /** Signal requested with .kill(). */
+  signal?: NodeJS.Signals;
+  finished: boolean;
+  cleanup: Array<() => void>;
+  onDone?: (err: Error | null, result: RunResult) => void;
 }
 
-function isWritable(val: unknown): val is Writable {
-  return Boolean(val && typeof val === "object" && typeof (val as Writable).write === "function");
-}
+/** Signals that pause or resume ffmpeg instead of ending it. */
+const NON_FATAL_SIGNALS = new Set(["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGUSR1", "SIGUSR2"]);
 
-function splitOptionArgs(opts: string | string[]): string[] {
-  if (Array.isArray(opts)) {
-    return opts.flatMap((o) => splitOptionArgs(o));
-  }
-  const trimmed = opts.trim();
-  if (!trimmed) return [];
-  // Keep single option token or split "-flag value" pairs safely without breaking quoted paths.
-  const match = trimmed.match(/^(-\S+)\s+(.+)$/);
-  if (match) {
-    return [match[1], match[2]];
-  }
-  return [trimmed];
-}
+const invalid = (message: string) => new FfloomError(message, { code: "ERR_INVALID_ARG" });
+const isObject = (value: unknown): value is object => value !== null && typeof value === "object";
 
-function normalizeBitrate(value: string | number): string {
-  return typeof value === "number" ? `${value}k` : String(value);
+function newOutput(): OutputEntry {
+  return {
+    pipeOptions: {},
+    audio: [],
+    audioFilters: [],
+    video: [],
+    videoFilters: [],
+    size: {},
+    options: [],
+  };
 }
 
 /**
- * Fluent FFmpeg command builder & runner (v0.1 frozen matrix, ADRs 05-10).
+ * fluent-ffmpeg's option rules: with a single argument (a string or an array), "-flag value"
+ * is split in two. With several arguments, each one is passed exactly as given.
+ */
+function optionList(args: unknown[]): string[] {
+  if (args.length !== 1) return args.flat().map(String);
+  return [args[0]].flat().flatMap((option) => {
+    const pair = String(option).match(/^(-\S+)\s+(.*\S)\s*$/s);
+    return pair ? [pair[1], pair[2]] : [String(option)];
+  });
+}
+
+/** 192, "192" and "192k" all mean 192 kbit/s. "1.5M" stays as written. */
+function bitrateValue(bitrate: string | number): string {
+  return /^\d+(\.\d+)?$/.test(String(bitrate)) ? `${bitrate}k` : String(bitrate);
+}
+
+/** Everything but a "-" lone dash that ffmpeg would mistake for a flag. */
+function outputPath(target: string): string {
+  return /^-./.test(target) ? `./${target}` : target;
+}
+
+// Typed listeners, plus the fluent-ffmpeg aliases (withVideoCodec, addOption...).
+export interface FfmpegCommand extends AliasMethods<FfmpegCommand> {
+  on(event: "start", listener: (commandLine: string) => void): this;
+  on(event: "progress", listener: (progress: ProgressEvent) => void): this;
+  on(event: "stderr", listener: (line: string) => void): this;
+  on(event: "codecData", listener: (...inputs: CodecData[]) => void): this;
+  on(
+    event: "error",
+    listener: (err: Error, stdout: string | null, stderr: string | null) => void
+  ): this;
+  on(event: "filenames", listener: (filenames: string[]) => void): this;
+  on(event: "end", listener: (stdout: string | null, stderr: string | null) => void): this;
+  on(event: string | symbol, listener: (...args: any[]) => void): this;
+}
+
+/**
+ * Fluent FFmpeg command builder and runner, API-compatible with fluent-ffmpeg.
  *
- * IMPORTANT (ADR-05):
- * - .run() and .save() ALWAYS return `this` (EventEmitter), never a Promise.
- * - FfmpegCommand is NEVER a thenable (no .then method).
- * - Use .runAsync() / .saveAsync() for Promise + AbortSignal workflows.
+ * `.run()` and `.save()` return the command, never a promise, and the command is never a
+ * thenable. Use `.runAsync()` or `.saveAsync()` for promises.
  */
 export class FfmpegCommand extends EventEmitter {
-  private readonly options: FfmpegCommandOptions;
+  public readonly options: FfmpegCommandOptions;
+  public logger: Required<FfmpegLogger>;
+  /** The running ffmpeg process, if any. */
+  public ffmpegProc?: ChildProcess;
+
   private inputs: InputEntry[] = [];
-  private outputs: OutputEntry[] = [];
-  private complexFilters: string[] = [];
-  private complexMaps: string[] = [];
-  private ffmpegProc: ChildProcess | null = null;
-  private killed = false;
-  private overrideFfmpegPath?: string;
-  private overrideFfprobePath?: string;
+  private outputs: OutputEntry[] = [newOutput()];
+  private complex: string[] = [];
+  private currentJob?: Job;
 
   constructor(input?: FfmpegInput | FfmpegCommandOptions, options?: FfmpegCommandOptions) {
     super();
-    if (
-      input &&
-      typeof input === "object" &&
-      !isReadable(input)
-    ) {
-      this.options = { ...(input as FfmpegCommandOptions) };
-    } else {
-      this.options = { ...(options ?? {}) };
-      if (input !== undefined) {
-        this.input(input as FfmpegInput);
-      }
-    }
-    this.overrideFfmpegPath = this.options.ffmpegPath;
-    this.overrideFfprobePath = this.options.ffprobePath;
-    this.ensureOutput();
+    const inputIsOptions = isObject(input) && !("readable" in input);
+    this.options = { ...(inputIsOptions ? (input as FfmpegCommandOptions) : options) };
+    const noop = () => {};
+    const { logger } = this.options;
+    this.logger = {
+      debug: (...args) => (logger?.debug ?? noop)(...args),
+      info: (...args) => (logger?.info ?? noop)(...args),
+      warn: (...args) => (logger?.warn ?? noop)(...args),
+      error: (...args) => (logger?.error ?? noop)(...args),
+    };
+    const source = inputIsOptions ? this.options.source : (input ?? this.options.source);
+    if (source) this.input(source as FfmpegInput);
   }
 
-  private ensureInput(): InputEntry {
-    if (this.inputs.length === 0) {
-      throw new FfloomError("No input specified before calling an input option.");
-    }
-    return this.inputs[this.inputs.length - 1];
+  private get lastInput(): InputEntry {
+    const last = this.inputs[this.inputs.length - 1];
+    if (!last) throw invalid("No input specified");
+    return last;
   }
 
-  private ensureOutput(): OutputEntry {
-    if (this.outputs.length === 0) {
-      this.outputs.push({
-        isStream: false,
-        options: [],
-        audioFilters: [],
-        videoFilters: [],
-        sizeState: {},
-        noVideo: false,
-        noAudio: false,
-      });
-    }
+  private get lastOutput(): OutputEntry {
     return this.outputs[this.outputs.length - 1];
+  }
+
+  private addInputOptions_(...options: Array<string | number>): this {
+    this.lastInput.options.push(...options.map(String));
+    return this;
+  }
+
+  private addTo(
+    list: "audio" | "video" | "options",
+    ...options: Array<string | number>
+  ): this {
+    this.lastOutput[list].push(...options.map(String));
+    return this;
   }
 
   // --- Setup ---
 
+  /** Like fluent-ffmpeg, this also becomes the default for commands without their own path. */
   public setFfmpegPath(binPath: string): this {
-    this.overrideFfmpegPath = binPath;
+    this.options.ffmpegPath = binPath;
+    setFfmpegPath(binPath);
     return this;
   }
 
+  /** Like fluent-ffmpeg, this also becomes the default for commands without their own path. */
   public setFfprobePath(binPath: string): this {
-    this.overrideFfprobePath = binPath;
+    this.options.ffprobePath = binPath;
+    setFfprobePath(binPath);
     return this;
   }
 
   // --- Inputs ---
 
   public input(source: FfmpegInput): this {
-    const stream = isReadable(source);
-    if (stream && this.inputs.some((i) => i.isStream)) {
-      throw new FfloomError(
-        "Multiple readable stream inputs are not supported on a single stdin (pipe:0) in ffloom v0.1.",
-        { code: "ERR_MULTIPLE_STREAM_INPUTS" }
-      );
+    if (typeof source !== "string") {
+      if (!isObject(source) || !(source as Readable).readable) throw invalid("Invalid input");
+      if (this.inputs.some((i) => typeof i.source !== "string")) {
+        throw new FfloomError("Only one input stream is supported", {
+          code: "ERR_MULTIPLE_STREAM_INPUTS",
+        });
+      }
+      source.pause();
     }
-    this.inputs.push({ source, isStream: stream, options: [] });
+    this.inputs.push({ source, options: [] });
     return this;
-  }
-
-  public addInput(source: FfmpegInput): this {
-    return this.input(source);
   }
 
   public inputFormat(format: string): this {
-    this.ensureInput().options.push("-f", format);
-    return this;
+    return this.addInputOptions_("-f", format);
   }
 
   public inputFPS(fps: number): this {
-    this.ensureInput().options.push("-r", String(fps));
-    return this;
-  }
-
-  public seekInput(seek: string | number): this {
-    this.ensureInput().options.push("-ss", String(seek));
-    return this;
-  }
-
-  public loop(duration?: string | number): this {
-    this.ensureInput().options.push("-loop", "1");
-    if (duration !== undefined) {
-      this.duration(duration);
-    }
-    return this;
+    return this.addInputOptions_("-r", fps);
   }
 
   public native(): this {
-    this.ensureInput().options.push("-re");
-    return this;
+    return this.addInputOptions_("-re");
   }
 
-  public inputOptions(...opts: Array<string | string[]>): this {
-    const entry = this.ensureInput();
-    for (const o of opts) {
-      entry.options.push(...splitOptionArgs(o));
-    }
-    return this;
+  public seekInput(seek: string | number): this {
+    return this.addInputOptions_("-ss", seek);
+  }
+
+  public loop(duration?: string | number): this {
+    this.addInputOptions_("-loop", 1);
+    return duration === undefined ? this : this.duration(duration);
+  }
+
+  public inputOptions(options: string | string[]): this;
+  public inputOptions(...options: Array<string | number>): this;
+  public inputOptions(...options: unknown[]): this {
+    return this.addInputOptions_(...optionList(options));
   }
 
   // --- Outputs ---
 
-  public output(target: FfmpegOutput): this {
-    const current = this.ensureOutput();
-    if (current.target === undefined) {
-      current.target = target;
-      current.isStream = isWritable(target);
-    } else {
-      this.outputs.push({
-        target,
-        isStream: isWritable(target),
-        options: [],
-        audioFilters: [],
-        videoFilters: [],
-        sizeState: {},
-        noVideo: false,
-        noAudio: false,
-      });
+  public output(target: FfmpegOutput, pipeOptions: PipeOptions = {}): this {
+    const isStream = isObject(target);
+    if (!target || (isStream && !(target as Writable).writable)) throw invalid("Invalid output");
+    if (isStream && this.outputs.some((o) => isObject(o.target))) {
+      throw invalid("Only one output stream is supported");
     }
+    if (this.lastOutput.target !== undefined) this.outputs.push(newOutput());
+    this.lastOutput.target = target;
+    this.lastOutput.pipeOptions = pipeOptions ?? {};
     return this;
   }
 
-  public addOutput(target: FfmpegOutput): this {
-    return this.output(target);
+  public outputOptions(options: string | string[]): this;
+  public outputOptions(...options: Array<string | number>): this;
+  public outputOptions(...options: unknown[]): this {
+    return this.addTo("options", ...optionList(options));
   }
 
-  public outputOptions(...opts: Array<string | string[]>): this {
-    const out = this.ensureOutput();
-    for (const o of opts) {
-      out.options.push(...splitOptionArgs(o));
-    }
-    return this;
-  }
-
-  public format(fmt: string): this {
-    this.ensureOutput().options.push("-f", fmt);
-    return this;
-  }
-
-  public toFormat(fmt: string): this {
-    return this.format(fmt);
+  public format(format: string): this {
+    return this.addTo("options", "-f", format);
   }
 
   public seek(seek: string | number): this {
-    this.ensureOutput().options.push("-ss", String(seek));
-    return this;
+    return this.addTo("options", "-ss", seek);
   }
 
-  public duration(dur: string | number): this {
-    this.ensureOutput().options.push("-t", String(dur));
-    return this;
+  public duration(duration: string | number): this {
+    return this.addTo("options", "-t", duration);
   }
 
   public map(spec: string): this {
-    this.ensureOutput().options.push("-map", spec);
-    return this;
+    return this.addTo("options", "-map", mapArgument(spec));
   }
 
   // --- Video ---
 
-  public videoCodec(codec: string): this {
-    this.ensureOutput().options.push("-c:v", codec);
+  public noVideo(): this {
+    this.lastOutput.video = ["-vn"];
+    this.lastOutput.videoFilters = [];
     return this;
   }
 
+  public videoCodec(codec: string): this {
+    return this.addTo("video", "-c:v", codec);
+  }
+
   public videoBitrate(bitrate: string | number, constant?: boolean): this {
-    const br = normalizeBitrate(bitrate);
-    const out = this.ensureOutput();
-    out.options.push("-b:v", br);
-    if (constant) {
-      out.options.push("-maxrate", br, "-minrate", br, "-bufsize", "3M");
-    }
+    const rate = bitrateValue(bitrate);
+    this.addTo("video", "-b:v", rate);
+    return constant
+      ? this.addTo("video", "-maxrate", rate, "-minrate", rate, "-bufsize", "3M")
+      : this;
+  }
+
+  public videoFilters(filters: FilterSpec | FilterSpec[]): this;
+  public videoFilters(...filters: FilterSpec[]): this;
+  public videoFilters(...filters: Array<FilterSpec | FilterSpec[]>): this {
+    this.lastOutput.videoFilters.push(...normalizeFilters(filters.flat()));
     return this;
   }
 
   public fps(fps: number): this {
-    this.ensureOutput().options.push("-r", String(fps));
-    return this;
-  }
-
-  public size(size: string): this {
-    this.ensureOutput().sizeState.size = size;
-    return this;
-  }
-
-  public aspect(aspect: string | number): this {
-    this.ensureOutput().sizeState.aspect = aspect;
-    return this;
-  }
-
-  public autopad(pad: boolean | string = true, color?: string): this {
-    const out = this.ensureOutput();
-    if (typeof pad === "string") {
-      out.sizeState.autopad = true;
-      out.sizeState.padColor = pad;
-    } else {
-      out.sizeState.autopad = Boolean(pad);
-      if (color) out.sizeState.padColor = color;
-    }
-    return this;
-  }
-
-  public videoFilters(filters: FilterSpec | FilterSpec[]): this {
-    this.ensureOutput().videoFilters.push(...normalizeFilters(filters));
-    return this;
-  }
-
-  public noVideo(): this {
-    this.ensureOutput().noVideo = true;
-    return this;
+    return this.addTo("video", "-r", fps);
   }
 
   public frames(count: number): this {
-    this.ensureOutput().options.push("-frames:v", String(count));
+    return this.addTo("video", "-frames:v", count);
+  }
+
+  public size(size: string): this {
+    return this.changeSize({ size });
+  }
+
+  public aspect(aspect: string | number): this {
+    return this.changeSize({ aspect: parseAspect(aspect) });
+  }
+
+  public autopad(color: string): this;
+  public autopad(pad?: boolean, color?: string): this;
+  public autopad(pad: boolean | string = true, color?: string): this {
+    return this.changeSize({
+      pad: typeof pad === "string" ? pad : pad && (color || "black"),
+    });
+  }
+
+  private changeSize(change: SizeState): this {
+    const size = { ...this.lastOutput.size, ...change };
+    buildSizeFilters(size); // Throws here, at the call that is wrong.
+    this.lastOutput.size = size;
     return this;
+  }
+
+  public keepDAR(): this {
+    return this.videoFilters([
+      { filter: "scale", options: { w: "if(gt(sar,1),iw*sar,iw)", h: "if(lt(sar,1),ih/sar,ih)" } },
+      { filter: "setsar", options: "1" },
+    ]);
   }
 
   // --- Audio ---
 
-  public audioCodec(codec: string): this {
-    this.ensureOutput().options.push("-c:a", codec);
+  public noAudio(): this {
+    this.lastOutput.audio = ["-an"];
+    this.lastOutput.audioFilters = [];
     return this;
+  }
+
+  public audioCodec(codec: string): this {
+    return this.addTo("audio", "-c:a", codec);
   }
 
   public audioBitrate(bitrate: string | number): this {
-    this.ensureOutput().options.push("-b:a", normalizeBitrate(bitrate));
-    return this;
+    return this.addTo("audio", "-b:a", bitrateValue(bitrate));
   }
 
   public audioChannels(channels: number): this {
-    this.ensureOutput().options.push("-ac", String(channels));
-    return this;
+    return this.addTo("audio", "-ac", channels);
   }
 
   public audioFrequency(freq: number): this {
-    this.ensureOutput().options.push("-ar", String(freq));
+    return this.addTo("audio", "-ar", freq);
+  }
+
+  public audioQuality(quality: number): this {
+    return this.addTo("audio", "-q:a", quality);
+  }
+
+  public audioFilters(filters: FilterSpec | FilterSpec[]): this;
+  public audioFilters(...filters: FilterSpec[]): this;
+  public audioFilters(...filters: Array<FilterSpec | FilterSpec[]>): this {
+    this.lastOutput.audioFilters.push(...normalizeFilters(filters.flat()));
     return this;
   }
 
-  public audioFilters(filters: FilterSpec | FilterSpec[]): this {
-    this.ensureOutput().audioFilters.push(...normalizeFilters(filters));
-    return this;
-  }
+  // --- Filter graphs and presets ---
 
-  public noAudio(): this {
-    this.ensureOutput().noAudio = true;
-    return this;
-  }
-
-  // --- Complex filters ---
-
-  public complexFilter(
-    filters: FilterSpec | FilterSpec[],
-    map?: string | string[]
-  ): this {
-    this.complexFilters.push(...normalizeFilters(filters));
-    if (map) {
-      const maps = Array.isArray(map) ? map : [map];
-      for (const m of maps) {
-        const formatted = m.startsWith("[") && m.endsWith("]") ? m : `[${m}]`;
-        this.complexMaps.push(formatted);
-      }
+  /** Calling it again replaces the previous graph, as in fluent-ffmpeg. */
+  public complexFilter(filters: FilterSpec | FilterSpec[], map?: string | string[]): this {
+    this.complex = ["-filter_complex", normalizeFilters(filters).join(";")];
+    for (const spec of map ? [map].flat() : []) {
+      this.complex.push("-map", mapArgument(spec));
     }
     return this;
   }
 
-  // --- Explicitly out of v0.1 scope (frozen matrix) ---
+  public preset(preset: string | ((command: this) => void)): this {
+    if (typeof preset !== "function") {
+      throw new NotSupportedError(
+        `preset("${preset}")`,
+        "Loading preset files by name breaks ESM and bundlers. Pass a function: .preset((command) => command.videoCodec('libx264'))."
+      );
+    }
+    preset(this);
+    return this;
+  }
+
+  // --- Not supported ---
 
   public flvmeta(): never {
     throw new NotSupportedError(
       "flvmeta()",
-      "Flash video metadata injection is obsolete and removed in ffloom."
+      "It needs the discontinued flvtool2 or flvmeta programs. Run them on the file after the \"end\" event."
     );
   }
 
-  public renice(): never {
-    throw new NotSupportedError(
-      "renice()",
-      "OS process priority is non-portable (not available on Windows). Adjust process priority externally if needed."
-    );
+  public setFlvtoolPath(_binPath?: string): never {
+    throw new NotSupportedError("setFlvtoolPath()", "It only served flvmeta(), which was removed.");
   }
 
-  public preset(fnOrName: string | ((cmd: this) => void)): this {
-    if (typeof fnOrName === "function") {
-      fnOrName(this);
-      return this;
-    }
-    throw new NotSupportedError(
-      `preset("${fnOrName}")`,
-      "String-based dynamic require presets break ESM and bundlers. Pass a configuration function instead: .preset((cmd) => cmd.videoCodec('libx264'))."
-    );
-  }
+  // --- Inspection ---
 
-  public mergeToFile(): never {
-    throw new NotSupportedError(
-      "mergeToFile()",
-      "Planned for v0.2. Use .complexFilter('concat=n=2:v=1:a=1') or FFmpeg concat demuxer with .inputOptions(['-f', 'concat', '-safe', '0'])."
-    );
-  }
-
-  // --- Inspection & Cloning ---
-
+  /**
+   * Copy the inputs and options. As in fluent-ffmpeg, outputs that already have a target
+   * are not copied, so the copy starts with a blank output.
+   */
   public clone(): FfmpegCommand {
-    const copy = new FfmpegCommand({ ...this.options });
-    copy.overrideFfmpegPath = this.overrideFfmpegPath;
-    copy.overrideFfprobePath = this.overrideFfprobePath;
-    copy.inputs = this.inputs.map((i) => ({
-      source: i.source,
-      isStream: i.isStream,
-      options: [...i.options],
-    }));
-    copy.outputs = this.outputs.map((o) => ({
-      target: o.target,
-      isStream: o.isStream,
-      options: [...o.options],
-      audioFilters: [...o.audioFilters],
-      videoFilters: [...o.videoFilters],
-      sizeState: { ...o.sizeState },
-      noVideo: o.noVideo,
-      noAudio: o.noAudio,
-    }));
-    copy.complexFilters = [...this.complexFilters];
-    copy.complexMaps = [...this.complexMaps];
+    const copy = new FfmpegCommand({ ...this.options, source: undefined });
+    copy.inputs = this.inputs.map((i) => ({ ...i, options: [...i.options] }));
+    copy.complex = [...this.complex];
+    const [first] = this.outputs;
+    if (first.target === undefined) {
+      copy.outputs = [
+        {
+          pipeOptions: { ...first.pipeOptions },
+          audio: [...first.audio],
+          audioFilters: [...first.audioFilters],
+          video: [...first.video],
+          videoFilters: [...first.videoFilters],
+          size: { ...first.size },
+          options: [...first.options],
+        },
+      ];
+    }
     return copy;
   }
 
+  /** The arguments ffmpeg will receive. */
   public getArgs(): string[] {
-    if (this.inputs.length === 0) {
-      throw new FfloomError("No input specified.");
-    }
-    const validOutputs = this.outputs.filter((o) => o.target !== undefined);
-    if (validOutputs.length === 0) {
-      throw new FfloomError("No output specified.");
-    }
+    const isFile = (o: OutputEntry) =>
+      typeof o.target === "string" && (!/^[a-z]{2,}:/i.test(o.target) || /^file:/i.test(o.target));
 
-    const args: string[] = [];
-
-    for (const inp of this.inputs) {
-      args.push(...inp.options, "-i", inp.isStream ? "pipe:0" : (inp.source as string));
-    }
-
-    if (this.complexFilters.length > 0) {
-      args.push("-filter_complex", this.complexFilters.join(";"));
-      for (const m of this.complexMaps) {
-        args.push("-map", m);
-      }
-    }
-
-    for (const out of validOutputs) {
-      if (out.noVideo) {
-        args.push("-vn");
-      } else {
-        const sizeFilters = buildSizeFilters(out.sizeState);
-        const allVf = [...sizeFilters, ...out.videoFilters];
-        if (allVf.length > 0) {
-          args.push("-vf", allVf.join(","));
-        }
-      }
-
-      if (out.noAudio) {
-        args.push("-an");
-      } else if (out.audioFilters.length > 0) {
-        args.push("-af", out.audioFilters.join(","));
-      }
-
-      args.push(...out.options);
-
-      if (out.isStream) {
-        args.push("pipe:1");
-      } else {
-        args.push("-y", out.target as string);
-      }
-    }
-
-    return args;
+    return [
+      ...this.inputs.flatMap((i) => [
+        ...i.options,
+        "-i",
+        typeof i.source === "string" ? i.source : "pipe:0",
+      ]),
+      ...(this.outputs.some(isFile) ? ["-y"] : []),
+      ...this.complex,
+      ...this.outputs.flatMap((o) => {
+        const videoFilters = [...o.videoFilters, ...normalizeFilters(buildSizeFilters(o.size))];
+        return [
+          ...o.audio,
+          ...(o.audioFilters.length ? ["-af", o.audioFilters.join(",")] : []),
+          ...o.video,
+          ...(videoFilters.length ? ["-vf", videoFilters.join(",")] : []),
+          ...o.options,
+          ...(o.target === undefined
+            ? []
+            : [typeof o.target === "string" ? outputPath(o.target) : "pipe:1"]),
+        ];
+      }),
+    ];
   }
 
-  // --- Probing ---
+  // --- Probing and capabilities ---
 
   public ffprobe(callback: FfprobeCallback): void;
-  public ffprobe(options: FfprobeOptions, callback: FfprobeCallback): void;
-  public ffprobe(
-    optionsOrCb: FfprobeOptions | FfprobeCallback,
-    maybeCb?: FfprobeCallback
-  ): void {
-    const inp = this.ensureInput();
-    const opts = typeof optionsOrCb === "function" ? {} : optionsOrCb;
-    const cb = typeof optionsOrCb === "function" ? optionsOrCb : maybeCb!;
-    ffprobeCb(
-      inp.source,
-      { ffprobePath: this.overrideFfprobePath, ...opts },
-      cb
-    );
+  public ffprobe(options: number | string[] | FfprobeOptions, callback: FfprobeCallback): void;
+  public ffprobe(index: number, options: string[], callback: FfprobeCallback): void;
+  public ffprobe(...args: unknown[]): void {
+    const { index, options, callback } = parseProbeArguments(args);
+    toCallback(this.probe(options, index), callback);
   }
 
   public ffprobeAsync(options: FfprobeOptions = {}): Promise<FfprobeData> {
-    const inp = this.ensureInput();
-    return ffprobeAsync(inp.source, {
-      ffprobePath: this.overrideFfprobePath,
-      ...options,
-    });
+    return this.probe(options);
   }
 
-  // --- Execution (ADR-05: .run()/.save() return `this`) ---
-
-  public save(outputPath: string): this {
-    return this.output(outputPath).run();
+  private async probe(options: FfprobeOptions, index = this.inputs.length - 1) {
+    const input = this.inputs[index];
+    if (!input) throw invalid(this.inputs.length ? "Invalid input index" : "No input specified");
+    const { ffprobePath, cwd } = this.options;
+    return ffprobeAsync(input.source, { ffprobePath, cwd, ...options });
   }
 
-  public saveToFile(outputPath: string): this {
-    return this.save(outputPath);
+  public getAvailableFilters(callback: (err: any, filters: Filters) => void): void {
+    toCallback(getFilters(this.options.ffmpegPath), callback);
   }
 
-  public pipe(stream?: Writable, options?: { end?: boolean }): Writable {
-    const target = stream ?? new PassThrough();
-    this.output(target);
-    this.run({ pipeEnd: options?.end });
+  public getAvailableCodecs(callback: (err: any, codecs: Codecs) => void): void {
+    toCallback(getCodecs(this.options.ffmpegPath), callback);
+  }
+
+  public getAvailableEncoders(callback: (err: any, encoders: Encoders) => void): void {
+    toCallback(getEncoders(this.options.ffmpegPath), callback);
+  }
+
+  public getAvailableFormats(callback: (err: any, formats: Formats) => void): void {
+    toCallback(getFormats(this.options.ffmpegPath), callback);
+  }
+
+  // --- Recipes ---
+
+  public save(outputFile: string): this {
+    return this.output(outputFile).run();
+  }
+
+  public pipe(options?: PipeOptions): PassThrough;
+  public pipe<T extends Writable>(stream: T, options?: PipeOptions): T;
+  public pipe(stream?: Writable | PipeOptions, options?: PipeOptions): Writable {
+    if (stream && !("writable" in stream)) {
+      options = stream as PipeOptions;
+      stream = undefined;
+    }
+    const target = (stream as Writable | undefined) ?? new PassThrough();
+    this.output(target, options).run();
     return target;
   }
 
-  public writeToStream(stream: Writable, options?: { end?: boolean }): Writable {
-    return this.pipe(stream, options);
-  }
-
-  public screenshots(config: ScreenshotsConfig, folder?: string): this {
-    const outFolder = folder || config.folder || ".";
-    const marks = config.timemarks || config.timestamps || (config.count ? [0] : [0]);
-    const baseName = config.filename || "tn_%i.png";
-    fs.mkdirSync(outFolder, { recursive: true });
-
-    const filenames: string[] = [];
-    const total = config.count ?? marks.length;
-
-    const runNext = (idx: number) => {
-      if (idx >= total) {
-        this.emit("filenames", filenames);
-        this.emit("end", null, null);
-        return;
-      }
-
-      const mark = marks[Math.min(idx, marks.length - 1)] ?? 0;
-      const sec = timemarkToSeconds(mark) ?? 0;
-      const filename = baseName
-        .replace(/%i/g, String(idx + 1))
-        .replace(/%s/g, String(sec))
-        .replace(/%b/g, "frame")
-        .replace(/%f/g, "frame");
-      const fullPath = path.join(outFolder, filename);
-      filenames.push(filename);
-
-      const sub = this.clone();
-      sub.outputs = [];
-      sub.ensureOutput();
-      sub.seekInput(sec);
-      if (config.size) sub.size(config.size);
-      sub.frames(1).output(fullPath);
-
-      sub
-        .on("start", (cmdLine) => {
-          if (idx === 0) this.emit("start", cmdLine);
-        })
-        .on("stderr", (line) => this.emit("stderr", line))
-        .on("error", (err, stdout, stderr) => this.emit("error", err, stdout, stderr))
-        .on("end", () => runNext(idx + 1))
-        .run();
-    };
-
-    queueMicrotask(() => runNext(0));
-    return this;
-  }
-
-  public takeScreenshots(config: ScreenshotsConfig, folder?: string): this {
-    return this.screenshots(config, folder);
-  }
-
-  public run(internalOpts?: { pipeEnd?: boolean }): this {
-    const args = this.getArgs();
-    const bin = resolveFfmpegExecutable(this.overrideFfmpegPath);
-
-    const streamInput = this.inputs.find((i) => i.isStream);
-    const streamOutput = this.outputs.find((o) => o.isStream);
-
-    const child = spawn(bin, args, {
-      cwd: this.options.cwd,
-      windowsHide: true,
-      stdio: ["pipe", streamOutput ? "pipe" : "ignore", "pipe"],
-    });
-
-    this.ffmpegProc = child;
-    this.killed = false;
-
-    const commandLine = `${bin} ${args.join(" ")}`;
-    this.emit("start", commandLine);
-
-    if (streamInput && child.stdin) {
-      child.stdin.on("error", (err: NodeJS.ErrnoException) => {
-        if (err.code !== "EPIPE" && err.code !== "ECONNRESET") {
-          this.emit("error", new FfloomError(`stdin error: ${err.message}`, { cause: err }));
-        }
-      });
-      (streamInput.source as Readable).pipe(child.stdin);
-    }
-
-    if (streamOutput && child.stdout) {
-      const dest = streamOutput.target as Writable;
-      dest.on("close", () => {
-        if (this.ffmpegProc && this.ffmpegProc.exitCode === null) {
-          this.kill("SIGKILL");
-        }
-      });
-      child.stdout.pipe(dest, { end: internalOpts?.pipeEnd ?? true });
-    }
-
-    const codecParser = new CodecDataParser();
-    const stderrLines: string[] = [];
-    const maxStderr = this.options.stdoutLines ?? 200;
-    let stderrRemainder = "";
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-
-    if (this.options.timeout && this.options.timeout > 0) {
-      timeoutHandle = setTimeout(() => {
-        this.kill("SIGKILL");
-      }, this.options.timeout * 1000);
-    }
-
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrRemainder += chunk.toString("utf8");
-      const parts = stderrRemainder.split(/\r\n|\n|\r/);
-      stderrRemainder = parts.pop() ?? "";
-
-      for (const rawLine of parts) {
-        const line = rawLine.trimEnd();
-        if (!line) continue;
-
-        stderrLines.push(line);
-        if (maxStderr > 0 && stderrLines.length > maxStderr) {
-          stderrLines.shift();
-        }
-        this.emit("stderr", line);
-
-        const codec = codecParser.feed(line);
-        if (codec) {
-          this.emit("codecData", codec);
-        }
-
-        const totalDur = this.options.inputDuration ?? codecParser.durationSeconds;
-        const progress = parseProgressLine(line, totalDur);
-        if (progress) {
-          this.emit("progress", progress);
-        }
-      }
-    });
-
-    child.on("error", (err) => {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      this.ffmpegProc = null;
-      this.emit(
-        "error",
-        new FfloomError(`Cannot spawn ffmpeg ("${bin}"): ${err.message}`, {
-          code: "ERR_FFMPEG_SPAWN",
-          cause: err,
+  public screenshots(config?: ScreenshotsConfig | number, folder?: string): this {
+    const { source } = this.lastInput;
+    const settings = readConfig(config, folder);
+    prepareScreenshots(this, source, settings).then(
+      ({ filenames, apply }) =>
+        setImmediate(() => {
+          this.emit("filenames", filenames);
+          apply();
+          this.run();
         }),
-        "",
-        stderrLines.join("\n")
-      );
-    });
-
-    child.on("close", (code, signal) => {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
-      this.ffmpegProc = null;
-      if (stderrRemainder.trim()) {
-        stderrLines.push(stderrRemainder.trim());
-      }
-      const stderrText = stderrLines.join("\n");
-
-      if (code === 0 && !this.killed) {
-        this.emit("end", "", stderrText);
-      } else {
-        this.emit("error", buildProcessError(code, signal, stderrText), "", stderrText);
-      }
-    });
-
+      (err) => setImmediate(() => this.emit("error", err, null, null))
+    );
     return this;
+  }
+
+  /** Join every input, one after the other, with the concat filter. */
+  public mergeToFile(target: FfmpegOutput, options?: PipeOptions | string): this {
+    const index = this.inputs.findIndex((i) => typeof i.source === "string");
+    this.probe({}, index).then(
+      ({ streams }) =>
+        setImmediate(() => {
+          const has = (type: string) => (streams.some((s) => s.codec_type === type) ? 1 : 0);
+          this.output(target, isObject(options) ? options : {})
+            .complexFilter({
+              filter: "concat",
+              options: { n: this.inputs.length, v: has("video"), a: has("audio") },
+            })
+            .run();
+        }),
+      (err) => setImmediate(() => this.emit("error", err, null, null))
+    );
+    return this;
+  }
+
+  // --- Execution ---
+
+  public run(): this {
+    this.start();
+    return this;
+  }
+
+  public runAsync({ signal }: RunAsyncOptions = {}): Promise<RunResult> {
+    return new Promise((resolve, reject) => {
+      const aborted = () =>
+        new FfloomError("ffmpeg was aborted", { code: "ABORT_ERR", cause: signal?.reason });
+      if (signal?.aborted) return reject(aborted());
+
+      const job = this.start((err, result) => {
+        signal?.removeEventListener("abort", onAbort);
+        if (err) reject(err);
+        else resolve(result);
+      });
+      const onAbort = () => this.stop(job, aborted());
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  /** Resolves when ffmpeg finished. Unlike .save(), a failure rejects the promise. */
+  public async saveAsync(outputFile: string, options?: RunAsyncOptions): Promise<RunResult> {
+    return this.output(outputFile).runAsync(options);
   }
 
   /**
-   * Graceful process termination (ADR-09): sends 'q\n' to stdin when possible,
-   * then escalates to signal/SIGKILL so no zombie FFmpeg process remains.
+   * Stop the running ffmpeg. The default SIGKILL ends it at once and can leave a truncated
+   * file. SIGTERM and SIGINT ask it to stop and close the file properly. The command then
+   * emits "error" with "ffmpeg was killed with signal ...".
    */
   public kill(signal: NodeJS.Signals = "SIGKILL"): this {
-    if (!this.ffmpegProc) {
+    const job = this.currentJob;
+    if (!job || job.finished) {
+      this.logger.warn("No running ffmpeg process, cannot send signal");
       return this;
     }
-    this.killed = true;
-    const proc = this.ffmpegProc;
-    const hasStreamInput = this.inputs.some((i) => i.isStream);
-
-    if (signal === "SIGTERM" && !hasStreamInput && proc.stdin && !proc.stdin.destroyed) {
-      try {
-        proc.stdin.write("q\n");
-      } catch {
-        // Ignore broken pipe.
-      }
-      const grace = this.options.killTimeout ?? 3000;
-      const timer = setTimeout(() => {
-        if (proc.exitCode === null) {
-          try {
-            proc.kill("SIGKILL");
-          } catch {
-            // Already exited.
-          }
-        }
-      }, grace);
-      proc.once("exit", () => clearTimeout(timer));
+    if (NON_FATAL_SIGNALS.has(signal)) {
+      job.proc?.kill(signal);
       return this;
     }
+    job.signal = signal;
+    if (!job.proc) return this; // Not spawned yet: start() will see the signal.
 
-    try {
-      proc.kill(signal);
-    } catch {
-      // Already exited.
+    if (signal === "SIGKILL") {
+      job.proc.kill(signal);
+      return this;
     }
+    // Windows has no signals: Node would terminate the process. Typing "q" is the clean way.
+    const canType = !this.inputs.some((i) => typeof i.source !== "string");
+    if (process.platform === "win32" && canType) job.proc.stdin?.write("q\n");
+    else job.proc.kill(signal);
+
+    const timer = setTimeout(() => job.proc?.kill("SIGKILL"), this.options.killTimeout ?? 3000);
+    job.cleanup.push(() => clearTimeout(timer));
     return this;
   }
 
-  // --- Promise API (explicit methods, ADR-05) ---
+  /** Change the process priority, from -20 (highest) to 19 (lowest). Works on Windows too. */
+  public renice(niceness = 0): this {
+    this.options.niceness = niceness;
+    this.applyNiceness();
+    return this;
+  }
 
-  public runAsync(opts: RunAsyncOptions = {}): Promise<{ stdout: string; stderr: string }> {
-    return new Promise((resolve, reject) => {
-      if (opts.signal?.aborted) {
-        reject(
-          new FfloomError("ffmpeg command aborted before start", {
-            code: "ABORT_ERR",
-            cause: opts.signal.reason,
-          })
-        );
-        return;
+  private applyNiceness(): void {
+    const niceness = this.options.niceness ?? this.options.priority;
+    const pid = this.ffmpegProc?.pid;
+    if (!niceness || !pid) return;
+    try {
+      os.setPriority(pid, Math.min(19, Math.max(-20, Math.round(niceness))));
+    } catch (err) {
+      this.logger.warn(`could not renice process ${pid}: ${(err as Error).message}`);
+    }
+  }
+
+  private stop(job: Job, reason: FfloomError): void {
+    if (job.finished) return;
+    job.failure ??= reason;
+    job.proc?.kill("SIGKILL");
+  }
+
+  /** Report the result exactly once. */
+  private finish(job: Job, err: Error | null, stdout = "", stderr = ""): void {
+    if (job.finished) return;
+    job.finished = true;
+    for (const undo of job.cleanup) undo();
+    if (this.currentJob === job) {
+      this.currentJob = undefined;
+      this.ffmpegProc = undefined;
+    }
+    try {
+      if (!err) this.emit("end", stdout, stderr);
+      // An "error" event without listeners throws. With runAsync() the promise reports it.
+      else if (!job.onDone || this.listenerCount("error")) this.emit("error", err, stdout, stderr);
+    } finally {
+      job.onDone?.(err, { stdout, stderr });
+    }
+  }
+
+  private start(onDone?: Job["onDone"]): Job {
+    if (!this.outputs.some((o) => o.target !== undefined)) throw invalid("No output specified");
+
+    const job: Job = { finished: false, cleanup: [], onDone };
+    this.currentJob = job;
+    this.watchInputStream(job);
+    // As in fluent-ffmpeg, nothing is emitted before the caller can attach its listeners.
+    setImmediate(() => {
+      const failure = job.failure ?? (job.signal && killedError(job.signal, ""));
+      if (failure) return this.finish(job, failure);
+      try {
+        this.spawnFfmpeg(job);
+      } catch (err) {
+        this.stop(job, err as FfloomError);
+        this.finish(job, err as Error);
       }
+    });
+    return job;
+  }
 
-      const onAbort = () => {
-        this.kill("SIGKILL");
-      };
+  private spawnFfmpeg(job: Job): void {
+    const args = this.getArgs();
+    const bin = resolveFfmpegExecutable(this.options.ffmpegPath);
+    const { cwd, timeout, stdoutLines = 100 } = this.options;
 
-      const cleanup = () => {
-        if (opts.signal) {
-          opts.signal.removeEventListener("abort", onAbort);
-        }
-      };
+    const proc = spawn(bin, args, { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    job.proc = proc;
+    this.ffmpegProc = proc;
+    if (this.options.niceness ?? this.options.priority) this.applyNiceness();
 
-      if (opts.signal) {
-        opts.signal.addEventListener("abort", onAbort, { once: true });
-      }
+    const codecData = new CodecDataParser();
+    const stdout = new LineRing(stdoutLines);
+    const stderr = new LineRing(stdoutLines, (line) => {
+      this.emit("stderr", line);
+      const inputs = codecData.feed(line);
+      if (inputs) this.emit("codecData", ...inputs);
+      const total = this.options.inputDuration ?? codecData.durationSeconds;
+      const progress = parseProgressLine(line, total);
+      if (progress) this.emit("progress", progress);
+    });
 
-      this.once("end", (stdout: string, stderr: string) => {
-        cleanup();
-        resolve({ stdout: stdout ?? "", stderr: stderr ?? "" });
-      });
+    proc.on("spawn", () => this.emit("start", `ffmpeg ${args.join(" ")}`));
+    proc.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr.append(chunk));
 
-      this.once("error", (err: Error) => {
-        cleanup();
-        if (opts.signal?.aborted) {
-          reject(
-            new FfloomError("ffmpeg command aborted", {
-              code: "ABORT_ERR",
-              cause: opts.signal.reason,
+    // ffmpeg may close stdin early, and callers may write "q" to it after it is gone.
+    proc.stdin.on("error", () => {});
+    const input = this.inputs.find((i) => typeof i.source !== "string")?.source as
+      | Readable
+      | undefined;
+    input?.pipe(proc.stdin);
+
+    const output = this.outputs.find((o) => isObject(o.target));
+    if (output) this.pipeOutput(job, proc, output);
+    else proc.stdout.setEncoding("utf8").on("data", (chunk: string) => stdout.append(chunk));
+
+    if (timeout) {
+      const timer = setTimeout(
+        () =>
+          this.stop(
+            job,
+            new FfloomError(`process ran into a timeout (${timeout}s)`, {
+              code: "ERR_FFMPEG_TIMEOUT",
             })
-          );
-          return;
-        }
-        reject(err);
-      });
+          ),
+        timeout * 1000
+      );
+      job.cleanup.push(() => clearTimeout(timer));
+    }
 
-      this.run();
+    proc.on("error", (cause) => {
+      if (proc.pid !== undefined) return; // A failed kill(), not a failed start.
+      const missingFolder = cwd !== undefined && !fs.existsSync(cwd);
+      const message = missingFolder
+        ? `Cannot start ffmpeg: the folder in the "cwd" option does not exist: ${cwd}`
+        : `Cannot find ffmpeg ("${bin}"): ${cause.message}`;
+      this.finish(job, new FfloomError(message, { code: "ERR_FFMPEG_SPAWN", cause }));
+    });
+
+    onClosed(
+      proc,
+      () => Boolean(job.failure ?? job.signal),
+      (code, signal) => {
+        stdout.close();
+        stderr.close();
+        const log = stderr.toString();
+        const killed = job.signal ?? signal;
+        const err =
+          job.failure ??
+          (killed ? killedError(killed, log) : code === 0 ? null : exitError(code, log));
+        this.finish(job, err, stdout.toString(), log);
+      }
+    );
+  }
+
+  /** A readable that fails or is destroyed must end the job, or ffmpeg would wait forever. */
+  private watchInputStream(job: Job): void {
+    const source = this.inputs.find((i) => typeof i.source !== "string")?.source as
+      | Readable
+      | undefined;
+    if (!source) return;
+
+    const fail = (message: string, cause?: Error) => {
+      const err = new FfloomError(`Input stream error: ${message}`, {
+        code: "ERR_INPUT_STREAM",
+        cause,
+      });
+      err.inputStreamError = cause;
+      this.stop(job, err);
+    };
+    const onError = (err: Error) => fail(err.message, err);
+    const onClose = () => {
+      if (source.readableEnded === false) fail("the stream was closed before it ended");
+    };
+
+    if (source.readableEnded || source.destroyed) {
+      fail("the stream was already consumed or destroyed", source.errored ?? undefined);
+    }
+    source.on("error", onError);
+    source.on("close", onClose);
+    job.cleanup.push(() => {
+      source.off("error", onError);
+      source.off("close", onClose);
+      if (job.proc?.stdin) source.unpipe(job.proc.stdin);
     });
   }
 
-  public saveAsync(
-    outputPath: string,
-    opts: RunAsyncOptions = {}
-  ): Promise<{ stdout: string; stderr: string }> {
-    return this.output(outputPath).runAsync(opts);
+  private pipeOutput(job: Job, proc: ChildProcess, output: OutputEntry): void {
+    const target = output.target as Writable;
+    const stdout = proc.stdout!;
+    const fail = (message: string, cause?: Error) => {
+      const err = new FfloomError(message, { code: "ERR_OUTPUT_STREAM", cause });
+      err.outputStreamError = cause;
+      this.stop(job, err);
+    };
+    const onError = (err: Error) => fail(`Output stream error: ${err.message}`, err);
+    // The target closes normally after ffmpeg's output ended. Before that, the reader left.
+    const onClose = () => {
+      if (!stdout.readableEnded) fail("Output stream closed");
+    };
+
+    target.on("error", onError);
+    target.on("close", onClose);
+    job.cleanup.push(() => {
+      target.off("error", onError);
+      target.off("close", onClose);
+    });
+    if (target.destroyed) return onClose();
+    stdout.pipe(target, output.pipeOptions);
   }
 }
+
+applyAliases(FfmpegCommand.prototype);

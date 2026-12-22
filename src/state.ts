@@ -1,5 +1,8 @@
 import fs from "node:fs";
+import path from "node:path";
 import { createRequire } from "node:module";
+
+type Tool = "ffmpeg" | "ffprobe";
 
 interface GlobalFfloomState {
   ffmpegPath: string | null;
@@ -8,26 +11,18 @@ interface GlobalFfloomState {
 
 const STATE_SYMBOL = Symbol.for("ffloom.state.v1");
 
-/**
- * Shared global state across ESM and CJS instances (ADR-10: avoids dual package hazard).
- */
+/** One set of paths per process, even when a bundler or npm ends up with two copies of ffloom. */
 function getGlobalState(): GlobalFfloomState {
   const g = globalThis as Record<symbol, GlobalFfloomState | undefined>;
-  if (!g[STATE_SYMBOL]) {
-    g[STATE_SYMBOL] = {
-      ffmpegPath: null,
-      ffprobePath: null,
-    };
-  }
-  return g[STATE_SYMBOL]!;
+  return (g[STATE_SYMBOL] ??= { ffmpegPath: null, ffprobePath: null });
 }
 
 export function setFfmpegPath(binPath: string | null): void {
-  getGlobalState().ffmpegPath = binPath;
+  getGlobalState().ffmpegPath = binPath || null;
 }
 
 export function setFfprobePath(binPath: string | null): void {
-  getGlobalState().ffprobePath = binPath;
+  getGlobalState().ffprobePath = binPath || null;
 }
 
 export function getConfiguredFfmpegPath(): string | null {
@@ -38,38 +33,42 @@ export function getConfiguredFfprobePath(): string | null {
   return getGlobalState().ffprobePath;
 }
 
-function tryOptionalPackage(pkgName: string): string | null {
-  try {
-    const req = createRequire(
-      typeof __filename === "string" ? __filename : process.cwd() + "/package.json"
-    );
-    const mod = req(pkgName);
-    const candidate = typeof mod === "string" ? mod : mod?.path || mod?.default || null;
-    if (typeof candidate === "string" && fs.existsSync(candidate)) {
-      return candidate;
+/** Look for @ffbins/<tool> next to ffloom, next to the running script and in the current folder. */
+function fromFfbins(tool: Tool): string | null {
+  const bases = [
+    typeof __filename === "string" ? __filename : undefined,
+    process.argv[1] ? path.resolve(process.argv[1]) : undefined,
+    path.join(process.cwd(), "package.json"),
+  ];
+  for (const base of bases) {
+    if (!base) continue;
+    try {
+      const mod = createRequire(base)(`@ffbins/${tool}`);
+      const file = typeof mod === "string" ? mod : mod?.path;
+      if (typeof file === "string" && fs.existsSync(file)) return file;
+    } catch {
+      // Not installed there.
     }
-  } catch {
-    // Optional binary package not installed.
   }
   return null;
 }
 
+function resolveTool(tool: Tool, override?: string): string {
+  const state = getGlobalState();
+  const env = process.env[tool === "ffmpeg" ? "FFMPEG_PATH" : "FFPROBE_PATH"];
+  const chosen =
+    override ||
+    (tool === "ffmpeg" ? state.ffmpegPath : state.ffprobePath) ||
+    // Like fluent-ffmpeg, ignore the variable when it points nowhere.
+    (env && fs.existsSync(env) ? env : null) ||
+    fromFfbins(tool);
+  return chosen || tool;
+}
+
 export function resolveFfmpegExecutable(override?: string): string {
-  if (override) return override;
-  const configured = getGlobalState().ffmpegPath;
-  if (configured) return configured;
-  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
-  const fromFfbins = tryOptionalPackage("@ffbins/ffmpeg");
-  if (fromFfbins) return fromFfbins;
-  return "ffmpeg";
+  return resolveTool("ffmpeg", override);
 }
 
 export function resolveFfprobeExecutable(override?: string): string {
-  if (override) return override;
-  const configured = getGlobalState().ffprobePath;
-  if (configured) return configured;
-  if (process.env.FFPROBE_PATH) return process.env.FFPROBE_PATH;
-  const fromFfbins = tryOptionalPackage("@ffbins/ffprobe");
-  if (fromFfbins) return fromFfbins;
-  return "ffprobe";
+  return resolveTool("ffprobe", override);
 }

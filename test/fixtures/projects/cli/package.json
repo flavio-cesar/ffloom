@@ -1,0 +1,8 @@
+{
+  "name": "convert",
+  "version": "1.0.0",
+  "main": "convert.js",
+  "dependencies": {
+    "fluent-ffmpeg": "2.1.3"
+  }
+}
