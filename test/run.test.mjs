@@ -251,7 +251,9 @@ test('kill("SIGTERM") works when ffmpeg does not read the keyboard', async () =>
   source.write(fs.readFileSync(clip));
   const fed = ffmpeg(source).videoCodec("mpeg4").save(file("fed.mp4"));
   const closed = outcome(fed);
-  await event(fed, "codecData");
+  // The stream stays open, so ffmpeg still expects data when it is stopped. Not before "progress":
+  // stopped before its first frame, FFmpeg 6 leaves an empty file, with or without ffloom.
+  await event(fed, "progress");
   fed.kill("SIGTERM");
   assert.match((await closed).err.message, /SIGTERM/);
   assert.ok((await ffprobeAsync(file("fed.mp4"))).format.duration > 0);

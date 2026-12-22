@@ -582,8 +582,9 @@ export class FfmpegCommand extends EventEmitter {
 
   /**
    * Stop the running ffmpeg. The default SIGKILL ends it at once and can leave a truncated
-   * file. SIGTERM and SIGINT ask it to stop and close the file properly. It can take as long
-   * as it needs, or up to the `killTimeout` option, which is 30 seconds on Windows. The
+   * file. SIGTERM and SIGINT ask it to stop and close the file properly. Before the first
+   * "progress" event there may be nothing to close yet, and the file can be empty. It can take
+   * as long as it needs, or up to the `killTimeout` option, which is 30 seconds on Windows. The
    * command then emits "error" with "ffmpeg was killed with signal ...".
    */
   public kill(name: NodeJS.Signals | (string & {}) = "SIGKILL"): this {

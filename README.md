@@ -109,7 +109,7 @@ Tested on Linux with FFmpeg 6.1, 8.1 and 9.1, and on Windows and macOS with the 
 ## Errors and stopping
 
 - A command ends with exactly one `end` or `error` event, after the process is gone.
-- `.kill()` stops at once and can leave a truncated file. `.kill("SIGTERM")` lets FFmpeg close the file properly, on Windows too. The `killTimeout` option, in ms, forces it after a while. The default is no limit, and 30 seconds on Windows, where an FFmpeg that is stuck waiting for the network does not see the request. Both end in an `error` event that says `ffmpeg was killed with signal ...`, as in `fluent-ffmpeg`.
+- `.kill()` stops at once and can leave a truncated file. `.kill("SIGTERM")` lets FFmpeg close the file properly, on Windows too. Before the first `progress` event there may be nothing to close yet, and the file can be empty. The `killTimeout` option, in ms, forces it after a while. The default is no limit, and 30 seconds on Windows, where an FFmpeg that is stuck waiting for the network does not see the request. Both end in an `error` event that says `ffmpeg was killed with signal ...`, as in `fluent-ffmpeg`.
 - An aborted `saveAsync()` rejects with `code: "ABORT_ERR"`. The incomplete file is not deleted.
 - Other codes: `ERR_FFMPEG_EXIT`, `ERR_FFMPEG_SPAWN`, `ERR_FFMPEG_TIMEOUT`, `ERR_INPUT_STREAM`, `ERR_OUTPUT_STREAM`.
 
