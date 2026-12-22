@@ -33,10 +33,9 @@ You also need FFmpeg. `ffloom` uses the first one it finds:
 1. the `ffmpegPath` option of the command
 2. `ffmpeg.setFfmpegPath("/path/to/ffmpeg")`
 3. the `FFMPEG_PATH` environment variable
-4. the [`@ffbins/ffmpeg`](https://github.com/flavio-cesar/ffbins) package, if installed
-5. `ffmpeg` in the system `PATH`
+4. `ffmpeg` in the system `PATH`
 
-`ffprobe` works the same way, with `ffprobePath`, `setFfprobePath`, `FFPROBE_PATH` and `@ffbins/ffprobe`. If you only configure `ffmpeg`, an `ffprobe` in the same folder is used.
+`ffprobe` works the same way, with `ffprobePath`, `setFfprobePath` and `FFPROBE_PATH`. If you only configure `ffmpeg`, an `ffprobe` in the same folder is used.
 
 ## Migrate from fluent-ffmpeg
 
