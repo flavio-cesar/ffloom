@@ -33,17 +33,16 @@ export function getConfiguredFfprobePath(): string | null {
   return getGlobalState().ffprobePath;
 }
 
-/** Look for @ffbins/<tool> next to ffloom, next to the running script and in the current folder. */
+/**
+ * Look for @ffbins/<tool> next to ffloom and next to the running script. Never in the current
+ * folder: loading a package from there would run code from wherever the user happens to be.
+ */
 function fromFfbins(tool: Tool): string | null {
-  const bases = [
-    typeof __filename === "string" ? __filename : undefined,
-    process.argv[1] ? path.resolve(process.argv[1]) : undefined,
-    path.join(process.cwd(), "package.json"),
-  ];
+  const bases = [typeof __filename === "string" ? __filename : undefined, process.argv[1]];
   for (const base of bases) {
     if (!base) continue;
     try {
-      const mod = createRequire(base)(`@ffbins/${tool}`);
+      const mod = createRequire(path.resolve(base))(`@ffbins/${tool}`);
       const file = typeof mod === "string" ? mod : mod?.path;
       if (typeof file === "string" && fs.existsSync(file)) return file;
     } catch {
@@ -53,22 +52,42 @@ function fromFfbins(tool: Tool): string | null {
   return null;
 }
 
-function resolveTool(tool: Tool, override?: string): string {
-  const state = getGlobalState();
-  const env = process.env[tool === "ffmpeg" ? "FFMPEG_PATH" : "FFPROBE_PATH"];
-  const chosen =
-    override ||
-    (tool === "ffmpeg" ? state.ffmpegPath : state.ffprobePath) ||
-    // Like fluent-ffmpeg, ignore the variable when it points nowhere.
-    (env && fs.existsSync(env) ? env : null) ||
-    fromFfbins(tool);
-  return chosen || tool;
+/** Windows looks for programs in the current folder before the PATH. Look in the PATH first. */
+function fromWindowsPath(tool: Tool): string | null {
+  if (process.platform !== "win32") return null;
+  const folders = (process.env.PATH ?? "").split(path.delimiter).filter((f) => path.isAbsolute(f));
+  return folders.map((f) => path.join(f, `${tool}.exe`)).find((f) => fs.existsSync(f)) ?? null;
+}
+
+/** Like fluent-ffmpeg, ignore the variable when it points nowhere. */
+function fromEnvironment(name: string): string | null {
+  const file = process.env[name];
+  return file && fs.existsSync(file) ? file : null;
 }
 
 export function resolveFfmpegExecutable(override?: string): string {
-  return resolveTool("ffmpeg", override);
+  return (
+    override ||
+    getGlobalState().ffmpegPath ||
+    fromEnvironment("FFMPEG_PATH") ||
+    fromFfbins("ffmpeg") ||
+    fromWindowsPath("ffmpeg") ||
+    "ffmpeg"
+  );
 }
 
-export function resolveFfprobeExecutable(override?: string): string {
-  return resolveTool("ffprobe", override);
+/** `ffmpeg` is the path a command uses. An ffprobe in the same folder is a good match for it. */
+export function resolveFfprobeExecutable(override?: string, ffmpeg?: string): string {
+  const configured = ffmpeg || getGlobalState().ffmpegPath || fromEnvironment("FFMPEG_PATH");
+  const sibling =
+    configured && path.join(path.dirname(configured), `ffprobe${path.extname(configured)}`);
+  return (
+    override ||
+    getGlobalState().ffprobePath ||
+    fromEnvironment("FFPROBE_PATH") ||
+    (sibling && path.dirname(configured) !== "." && fs.existsSync(sibling) ? sibling : null) ||
+    fromFfbins("ffprobe") ||
+    fromWindowsPath("ffprobe") ||
+    "ffprobe"
+  );
 }

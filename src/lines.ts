@@ -14,9 +14,12 @@ export class LineRing {
     // half of "\r\n", drop the "\n" that starts the next chunk.
     const text = this.endedInCR && chunk.startsWith("\n") ? chunk.slice(1) : chunk;
     if (chunk) this.endedInCR = chunk.endsWith("\r");
-    const parts = (this.rest + text).split(/\r\n|\n|\r/);
-    this.rest = parts.pop() ?? "";
-    for (const line of parts) this.push(line);
+    const [first, ...others] = text.split(/\r\n|\n|\r/);
+    this.rest += first;
+    for (const part of others) {
+      this.push(this.rest);
+      this.rest = part;
+    }
   }
 
   public close(): void {

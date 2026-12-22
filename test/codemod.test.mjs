@@ -97,6 +97,12 @@ test("code that is easy to misread", async () => {
     ["import x = require('fluent-ffmpeg');", 1],
     ["import 'fluent-ffmpeg';", 1],
     ["require(`fluent-ffmpeg`)", 1],
+    ['jest.mock<typeof import("fluent-ffmpeg")>("fluent-ffmpeg")', 2],
+    ["createRequire(import.meta.url)('fluent-ffmpeg')", 1],
+    ["mock.module('fluent-ffmpeg', {})", 1],
+    ["require.resolve('fluent-ffmpeg'); import.meta.resolve('fluent-ffmpeg')", 2],
+    ["Promise.resolve('fluent-ffmpeg'); path.resolve('fluent-ffmpeg')", 0],
+    ["let a = i++ / 2; `x\ny`; require('fluent-ffmpeg')", 1],
     ["require('fluent-ffmpeg-extra'); require('x/fluent-ffmpeg')", 0],
   ];
   for (const [code, expected] of cases) {
@@ -114,6 +120,43 @@ test("package.json already on ffloom, or without fluent-ffmpeg, stays as it is",
   assert.deepEqual(JSON.parse(both.code).dependencies, { ffloom: "^9.0.0" });
   const pinned = migratePackageJson('{"overrides":{"fluent-ffmpeg":{"async":"3"}}}', version);
   assert.equal(pinned.warnings.length, 1);
+});
+
+test("what it cannot read or convert is reported, never silently skipped", () => {
+  const lost = migrateCode("<p>a ` b</p>;\nconst f = require('fluent-ffmpeg');");
+  assert.deepEqual([lost.changes, lost.warnings[0].line], [0, 2]);
+  const fork = migratePackageJson('{"dependencies":{"fluent-ffmpeg":"github:me/fork"},"scripts":{"b":"x --external:fluent-ffmpeg"}}', version);
+  assert.deepEqual([fork.changes, fork.warnings.length], [0, 2]);
+});
+
+test("files it must not damage", () => {
+  const dir = tempDir();
+  const write = (name, content) => {
+    fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+    fs.writeFileSync(path.join(dir, name), content);
+  };
+  const code = "require('fluent-ffmpeg'); // conversão";
+  write("a-latin1.js", Buffer.from(code, "latin1"));
+  write("b-readonly.js", code);
+  write("c.js", code);
+  write("node_modules/x/index.js", code);
+  write(".storybook/main.js", code);
+  write("src/build/index.js", code);
+  fs.chmodSync(path.join(dir, "b-readonly.js"), 0o444);
+  const { stdout, status } = cli(dir, "migrate", "--write");
+  assert.deepEqual(fs.readFileSync(path.join(dir, "a-latin1.js")), Buffer.from(code, "latin1"));
+  assert.match(stdout, /a-latin1\.js:1 {2}Not a UTF-8 file/);
+  if (process.getuid?.() !== 0) {
+    assert.match(stdout, /b-readonly\.js:1 {2}Could not write/);
+    assert.equal(status, 1);
+  }
+  assert.match(read(dir, "c.js"), /'ffloom'.*conversão/);
+  for (const same of ["node_modules/x/index.js", ".storybook/main.js"]) assert.equal(read(dir, same), code);
+  assert.match(stdout, /Skipped folders: \.storybook, src[\\/]build/);
+  assert.doesNotMatch(stdout, /node_modules/);
+  fs.chmodSync(path.join(dir, "b-readonly.js"), 0o644);
+  cli(dir, "migrate", "--write", "src/build");
+  assert.match(read(dir, "src/build/index.js"), /'ffloom'/);
 });
 
 test("the command line explains wrong use", async () => {

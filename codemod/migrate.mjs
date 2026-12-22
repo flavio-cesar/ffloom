@@ -6,10 +6,13 @@ const OLD = "fluent-ffmpeg";
 const NEW = "ffloom";
 const CODE = /\.[cm]?[jt]sx?$/;
 const OTHER = /\.(vue|svelte|astro|mdx?|html)$|^tsconfig.*\.json$/;
-const SKIP = new Set(["node_modules", "bower_components", "dist", "build", "out", "coverage", "vendor"]);
+/** Never read. */
+const NEVER = new Set(["node_modules", "bower_components", ".git"]);
+/** Usually generated. Skipped, but listed, because a project may keep its own code there. */
+const GENERATED = new Set(["dist", "build", "out", "coverage", "vendor"]);
 
 /** Functions whose first argument is a module name. */
-const LOADERS = new Set(["require", "import", "resolve", "mock", "unmock", "doMock", "dontMock", "requireActual", "requireMock", "importActual", "importMock"]);
+const LOADERS = new Set(["require", "import", "mock", "unmock", "doMock", "dontMock", "doUnmock", "setMock", "requireActual", "requireMock", "importActual", "importMock", "unstable_mockModule", "createRequire"]);
 
 const FLV = "ffloom has no flvmeta support. Run flvtool2 or flvmeta on the file after the \"end\" event.";
 const PRESET = "presets are not loaded by name. Import the file and pass its function: .preset(presetFile.load).";
@@ -29,10 +32,29 @@ export function migrateCode(code) {
   const warn = (token, message) =>
     warnings.push({ line: code.slice(0, token.start).split("\n").length, message });
 
+  /** Index of the bracket that opens the one closed at `i`. */
+  const opening = (i, open, close) => {
+    let depth = 0;
+    for (; i >= 0; i -= 1) {
+      if (tokens[i].type === "string") continue;
+      if (tokens[i].value === close) depth += 1;
+      else if (tokens[i].value === open && (depth -= 1) === 0) return i;
+    }
+    return -1;
+  };
+
   const isLoad = (i) => {
     const before = tokens[i - 1]?.value;
     if (before === "from" || before === "import") return true;
-    return before === "(" && LOADERS.has(tokens[i - 2]?.value);
+    if (before !== "(") return false;
+    let name = i - 2;
+    if (tokens[name]?.value === ">") name = opening(name, "<", ">") - 1; // vi.importActual<...>(
+    if (tokens[name]?.value === ")") name = opening(name, "(", ")") - 1; // createRequire(...)(
+    const called = tokens[name]?.value;
+    const object = tokens[name - 1]?.value === "." ? tokens[name - 2]?.value : undefined;
+    if (called === "resolve") return object === "require" || object === "meta";
+    if (called === "module") return object === "mock";
+    return LOADERS.has(called);
   };
 
   tokens.forEach((token, i) => {
@@ -67,6 +89,14 @@ export function migrateCode(code) {
     if (!member && token.value === "presets" && next === ":") warn(token, `"presets" option: ${PRESET}`);
   });
 
+  // Inside a template, or where the scanner lost its way, the old name is not a token.
+  for (const { index } of code.matchAll(new RegExp(`(["'\`])${OLD}\\1`, "g"))) {
+    const seen = all.some((t) =>
+      t.type === "comment" ? t.start < index && index < t.end : t.type === "string" && t.start === index
+    );
+    if (!seen) warn({ start: index }, `"${OLD}" is here inside other text and was left as it is. Check it by hand.`);
+  }
+
   let out = code;
   for (const { start, end } of edits.reverse()) {
     out = out.slice(0, start + 1) + NEW + out.slice(end - 1);
@@ -82,6 +112,11 @@ export function migratePackageJson(text, version) {
   let changes = 0;
   for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
     if (!pkg[field]) continue;
+    const range = pkg[field][OLD];
+    if (typeof range === "string" && /^[a-z+]+:|\//i.test(range)) {
+      warnings.push({ line: 1, message: `"${field}" installs ${OLD} from ${range}. It was left as it is: replace it with ffloom by hand.` });
+      continue;
+    }
     const entries = Object.entries(pkg[field]);
     const kept = entries
       .filter(([name]) => name !== `@types/${OLD}`)
@@ -91,8 +126,9 @@ export function migratePackageJson(text, version) {
     changes += 1;
     pkg[field] = Object.fromEntries(kept);
   }
-  for (const field of ["overrides", "resolutions", "pnpm"]) {
-    if (JSON.stringify(pkg[field] ?? null).includes(OLD)) {
+  const handled = new Set(["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "name", "description", "keywords"]);
+  for (const [field, value] of Object.entries(pkg)) {
+    if (!handled.has(field) && JSON.stringify(value).includes(OLD)) {
       warnings.push({ line: 1, message: `"${field}" still mentions ${OLD}. Review it by hand.` });
     }
   }
@@ -104,7 +140,7 @@ export function migratePackageJson(text, version) {
   return { code, changes, warnings };
 }
 
-function* walk(target) {
+function* walk(target, skipped) {
   if (fs.statSync(target).isFile()) {
     yield target;
     return;
@@ -112,25 +148,42 @@ function* walk(target) {
   for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
     const full = path.join(target, entry.name);
     if (entry.isDirectory()) {
-      if (!SKIP.has(entry.name) && !entry.name.startsWith(".")) yield* walk(full);
+      if (NEVER.has(entry.name)) continue;
+      if (GENERATED.has(entry.name) || entry.name.startsWith(".")) skipped.push(full);
+      else yield* walk(full, skipped);
     } else if (entry.isFile()) {
       yield full;
     }
   }
 }
 
+/** Text of a UTF-8 file, or null: rewriting a file in another encoding would destroy its accents. */
+function readText(file) {
+  const bytes = fs.readFileSync(file);
+  const text = bytes.toString("utf8");
+  return Buffer.from(text).equals(bytes) ? text : null;
+}
+
 /** Migrate files and folders. Nothing is written unless `write` is true. */
 export function migrate(targets, { version, write = false }) {
   const files = [];
+  const skipped = [];
   for (const target of targets) {
-    for (const file of walk(target)) {
+    for (const file of walk(target, skipped)) {
       const name = path.basename(file);
       const isPackage = name === "package.json";
       if (!isPackage && !CODE.test(name) && !OTHER.test(name)) continue;
-      const text = fs.readFileSync(file, "utf8");
+      let text = "";
       let result;
       try {
-        if (isPackage) result = migratePackageJson(text, version);
+        text = readText(file);
+        if (text === null) {
+          const mentions = fs.readFileSync(file, "latin1").includes(OLD);
+          result = {
+            changes: 0,
+            warnings: mentions ? [{ line: 1, message: "Not a UTF-8 file, so it was not changed. Convert it to UTF-8 or change it by hand." }] : [],
+          };
+        } else if (isPackage) result = migratePackageJson(text, version);
         else if (CODE.test(name)) result = migrateCode(text);
         else {
           const at = text.indexOf(OLD);
@@ -144,9 +197,15 @@ export function migrate(targets, { version, write = false }) {
         result = { code: text, changes: 0, warnings: [{ line: 1, message: `Could not read this file: ${err.message}` }] };
       }
       if (!result.changes && !result.warnings.length) continue;
-      if (write && result.changes) fs.writeFileSync(file, result.code);
-      files.push({ file, changes: result.changes, warnings: result.warnings });
+      if (write && result.changes) {
+        try {
+          fs.writeFileSync(file, result.code);
+        } catch (err) {
+          result = { changes: 0, failed: true, warnings: [{ line: 1, message: `Could not write this file: ${err.message}` }, ...result.warnings] };
+        }
+      }
+      files.push({ file, changes: result.changes, failed: Boolean(result.failed), warnings: result.warnings });
     }
   }
-  return files;
+  return { files, skipped };
 }

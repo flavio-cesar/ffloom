@@ -28,24 +28,44 @@ const MISSING_IN_VIDEO = {
   chroma_location: "unspecified",
 };
 
-/** fluent-ffmpeg turns every plain decimal value into a number, except inside tags. */
+/**
+ * fluent-ffmpeg turns plain decimal values into numbers. It leaves tags and negative
+ * values as text.
+ */
 function convert(raw: Json, missing: Json = {}): Json {
   const out: Json = {};
   for (const [key, value] of Object.entries(raw)) {
-    out[key] = typeof value === "string" && /^\d+(\.\d+)?$/.test(value) ? Number(value) : value;
+    if (typeof value === "string" && /^\d+(\.\d+)?$/.test(value)) out[key] = Number(value);
+    else out[key] = typeof value === "number" && value < 0 ? String(value) : value;
   }
   return { ...missing, ...out };
+}
+
+/** Side data, such as the rotation of a phone video, is also available in the stream itself. */
+function convertStream(raw: Json): Json {
+  const missing =
+    raw.codec_type === "video"
+      ? MISSING_IN_VIDEO
+      : raw.codec_type === "audio"
+        ? MISSING_IN_AUDIO
+        : MISSING_IN_STREAM;
+  const sideData = (raw.side_data_list ?? []) as Json[];
+  return { ...convert(Object.assign({}, ...sideData)), ...convert(raw, missing) };
+}
+
+/** Chapter tags are in `tags` and, as in fluent-ffmpeg, in keys such as "TAG:title". */
+function convertChapter(raw: Json): Json {
+  const tags = Object.entries((raw.tags ?? {}) as Json).map(([key, value]) => [`TAG:${key}`, value]);
+  return { ...convert(raw), ...Object.fromEntries(tags) };
 }
 
 /** Give ffprobe's JSON the types and "N/A" markers fluent-ffmpeg users expect. */
 export function normalizeFfprobeJson(raw: unknown): FfprobeData {
   const data = (raw ?? {}) as { streams?: Json[]; format?: Json; chapters?: Json[] };
-  const missing = (type: unknown) =>
-    type === "video" ? MISSING_IN_VIDEO : type === "audio" ? MISSING_IN_AUDIO : MISSING_IN_STREAM;
   return {
-    streams: (data.streams ?? []).map((s) => convert(s, missing(s.codec_type))),
+    streams: (data.streams ?? []).map(convertStream),
     format: data.format ? convert(data.format, MISSING_IN_FORMAT) : {},
-    chapters: (data.chapters ?? []).map((c) => convert(c)),
+    chapters: (data.chapters ?? []).map(convertChapter),
   } as unknown as FfprobeData;
 }
 
@@ -68,7 +88,7 @@ export function ffprobeAsync(
       );
     }
 
-    const bin = resolveFfprobeExecutable(options.ffprobePath);
+    const bin = resolveFfprobeExecutable(options.ffprobePath, options.ffmpegPath);
     const child = spawn(
       bin,
       [

@@ -66,7 +66,7 @@ export function* tokenize(code) {
         i += 1;
         previous = "string";
       }
-    } else if (c === "/" && REGEX_BEFORE.has(previous)) {
+    } else if (c === "/" && REGEX_BEFORE.has(previous) && !/(\+\+|--)\s*$/.test(code.slice(Math.max(0, i - 20), i))) {
       let inClass = false;
       i += 1;
       while (i < code.length && code[i] !== "\n" && (inClass || code[i] !== "/")) {

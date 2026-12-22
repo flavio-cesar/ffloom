@@ -61,7 +61,7 @@ test("finds @ffbins next to it, whatever the current folder", async () => {
   const show = 'console.log(f.resolveFfmpegExecutable())';
   fs.writeFileSync(path.join(app, "esm.mjs"), `import f from "ffloom"; ${show}`);
   fs.writeFileSync(path.join(app, "cjs.cjs"), `const f = require("ffloom"); ${show}`);
-  assert.equal(run(app, "cjs.cjs"), "ffmpeg");
+  assert.doesNotMatch(run(app, "cjs.cjs"), /@ffbins/);
   const bin = fakeFfbins(path.join(app, "node_modules"));
   for (const script of ["esm.mjs", "cjs.cjs"]) {
     assert.equal(run(app, script), bin);
@@ -77,6 +77,17 @@ test("finds @ffbins in a pnpm layout, where only the app can see it", async () =
   fs.writeFileSync(path.join(pnpm, "app.mjs"), 'import f from "ffloom"; console.log(f.resolveFfmpegExecutable())');
   const bin = fakeFfbins(path.join(pnpm, "node_modules"));
   assert.equal(run(dir, path.join(pnpm, "app.mjs")), bin);
+});
+
+test("never loads @ffbins from the folder the user is in", () => {
+  const cloned = path.join(dir, "cloned");
+  const planted = path.join(cloned, "node_modules/@ffbins/ffmpeg");
+  fs.mkdirSync(planted, { recursive: true });
+  fs.writeFileSync(path.join(planted, "index.js"), 'console.log("planted code ran"); exports.path = __filename;');
+  fs.rmSync(path.join(app, "node_modules/@ffbins"), { recursive: true });
+  for (const script of ["esm.mjs", "cjs.cjs"]) {
+    assert.doesNotMatch(run(cloned, path.join(app, script)), /planted/);
+  }
 });
 
 test("types work with the older Node10 module resolution", async () => {

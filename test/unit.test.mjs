@@ -48,12 +48,21 @@ test("differences from fluent-ffmpeg that fix a command it would break", () => {
   // "1.5M" became "1.5Mk".
   assert.deepEqual(args(ffmpeg("i").videoBitrate("1.5M")), ["-b:v", "1.5M"]);
   // Stream specifiers became link labels: "[0:v]".
-  assert.deepEqual(args(ffmpeg("i").map("0:v").map("1:a:0?").map("-0:s").map("0")).filter((a) => a !== "-map"), ["0:v", "1:a:0?", "-0:s", "0"]);
+  assert.deepEqual(args(ffmpeg("i").map("0:v").map("1:a:0?").map("-0:s")).filter((a) => a !== "-map"), ["0:v", "1:a:0?", "-0:s"]);
+  // A bare number is still a label, as before.
+  assert.deepEqual(args(ffmpeg("i").map("1")), ["-map", "[1]"]);
   // Characters that end a filter are quoted, unless the caller already escaped them.
   assert.deepEqual(args(ffmpeg("i").videoFilters({ filter: "x", options: { a: "1;2", b: "\\[3", c: "'4,5'" } })), ["-vf", "x=a='1;2':b=\\[3:c='4,5'"]);
 });
 
+test("a clone has its own options", () => {
+  const original = ffmpeg("in.mp4").inputOptions("-re");
+  original.clone().inputOptions("-an").videoCodec("copy");
+  assert.deepEqual(original.output("o").getArgs(), ["-re", "-i", "in.mp4", "-y", "o"]);
+});
+
 test("mistakes throw at the call that is wrong", () => {
+  assert.throws(() => ffmpeg(Buffer.alloc(9e6)), /not a buffer or a list/);
   assert.throws(() => ffmpeg("i").size("big"), /Invalid size specified: big/);
   assert.throws(() => ffmpeg("i").aspect("wide"), /Invalid aspect ratio: wide/);
   assert.throws(() => ffmpeg("i").output(""), /Invalid output/);
@@ -92,6 +101,7 @@ test("progress lines of FFmpeg 6 to 9", () => {
   });
   const na = parseProgressLine("size=N/A time=N/A bitrate=N/A speed=N/A", 10);
   assert.deepEqual([na.targetSize, na.currentKbps, na.percent], [0, 0, undefined]);
+  assert.equal(parseProgressLine(line, 2).percent, 100);
   assert.equal(parseProgressLine("[Parsed_x] pts_time=3 time=00:00:01"), null);
 });
 
@@ -105,6 +115,9 @@ Stream mapping:
 Output #0, avi, to 'b.avi':`.split("\n");
   const [data] = lines.map((l) => parser.feed(l)).filter(Boolean);
   assert.equal(parser.durationSeconds, 2);
+  const two = new CodecDataParser();
+  for (const l of ["Input #0, avi, from 'a':", "  Duration: 00:00:04.00, x", "Input #1, avi, from 'b':", "  Duration: 00:00:09.00, x"]) two.feed(l);
+  assert.equal(two.durationSeconds, 4);
   assert.deepEqual(data, [{
     format: "mov,mp4,m4a,3gp,3g2,mj2", duration: "00:00:02.00",
     video: "h264 (High)", video_details: ["h264 (High)", "yuv420p", "64x48"],
@@ -119,16 +132,32 @@ test("output lines: any line ending, split anywhere, and a limit", () => {
   assert.deepEqual(seen, ["a", "b", "p1", "p2"]); // Progress is reported without waiting.
   ring.close();
   assert.equal(String(ring), "p2\nend");
+
+  // 40 MB without a line break must not take quadratic time.
+  const big = new LineRing(0);
+  const chunk = "x".repeat(65536);
+  const started = Date.now();
+  for (let i = 0; i < 640; i += 1) big.append(chunk);
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(String(big).length, 640 * 65536);
 });
 
 test("ffprobe JSON gets fluent-ffmpeg's numbers and N/A", () => {
   const { format, streams, chapters } = normalizeFfprobeJson({
     format: { duration: "12.345000", size: "1048576", tags: { track: "3" } },
     streams: [{ index: 0, codec_type: "audio", sample_rate: "48000", id: "0x1", profile: "LC" }],
-    chapters: [{ id: 0, start_time: "0.000" }],
+    chapters: [{ id: 0, start_time: "0.000", tags: { title: "One" } }],
   });
   assert.deepEqual([format.duration, format.size, format.bit_rate, format.tags.track], [12.345, 1048576, "N/A", "3"]);
   assert.deepEqual([streams[0].sample_rate, streams[0].id, streams[0].nb_frames], [48000, "0x1", "N/A"]);
   assert.equal(chapters[0].start_time, 0);
+  assert.deepEqual([chapters[0].tags.title, chapters[0]["TAG:title"]], ["One", "One"]);
+  const phone = normalizeFfprobeJson({
+    streams: [
+      { codec_type: "video", side_data_list: [{ side_data_type: "Display Matrix", rotation: 90 }] },
+      { codec_type: "video", side_data_list: [{ rotation: -90 }] },
+    ],
+  }).streams;
+  assert.deepEqual(phone.map((s) => s.rotation), [90, "-90"]); // The types fluent-ffmpeg gives.
   assert.deepEqual(normalizeFfprobeJson({}), { streams: [], format: {}, chapters: [] });
 });

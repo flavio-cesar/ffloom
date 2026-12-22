@@ -2,7 +2,7 @@
 
 # ffloom
 
-**A maintained replacement for `fluent-ffmpeg`. Same API, zero dependencies.**
+**A drop-in replacement for `fluent-ffmpeg`, which is archived. Same API, zero dependencies.**
 
 [![Node >= 18](https://img.shields.io/badge/Node-%3E%3D18-0f172a?style=flat-square)](https://nodejs.org/)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-16a34a?style=flat-square)](#what-changes)
@@ -13,14 +13,14 @@
 
 </div>
 
-`fluent-ffmpeg` was archived in 2025 and still gets about 4 million downloads a week. It stopped keeping up with FFmpeg: with FFmpeg 8.1, a command that reads from `lavfi` fails before it starts ([#1282](https://github.com/fluent-ffmpeg/node-fluent-ffmpeg/issues/1282)).
+`fluent-ffmpeg` served Node.js for more than ten years. It was archived in 2025 and still gets about 4 million downloads a week (December 2026), but FFmpeg moved on. With FFmpeg 8.1, a command that reads from `lavfi` fails before it starts ([#1282](https://github.com/fluent-ffmpeg/node-fluent-ffmpeg/issues/1282)).
 
 ```text
 fluent-ffmpeg 2.1.3   Input format lavfi is not available
 ffloom                works
 ```
 
-`ffloom` has every public method of `fluent-ffmpeg` 2.1.3, with the same names and aliases. Most projects only change the import.
+`ffloom` has every public method of `fluent-ffmpeg` 2.1.3, with the same names and aliases. If your code only uses the public API, changing the import should be enough. This is a young project, so run your tests after the change.
 
 ## Install
 
@@ -36,7 +36,7 @@ You also need FFmpeg. `ffloom` uses the first one it finds:
 4. the [`@ffbins/ffmpeg`](https://github.com/flavio-cesar/ffbins) package, if installed
 5. `ffmpeg` in the system `PATH`
 
-`ffprobe` works the same way, with `ffprobePath`, `setFfprobePath`, `FFPROBE_PATH` and `@ffbins/ffprobe`.
+`ffprobe` works the same way, with `ffprobePath`, `setFfprobePath`, `FFPROBE_PATH` and `@ffbins/ffprobe`. If you only configure `ffmpeg`, an `ffprobe` in the same folder is used.
 
 ## Migrate from fluent-ffmpeg
 
@@ -110,7 +110,7 @@ Tested on Linux with FFmpeg 6.1, 8.1 and 9.1, and on Windows and macOS with the 
 ## Errors and stopping
 
 - A command ends with exactly one `end` or `error` event, after the process is gone.
-- `.kill()` stops at once and can leave a truncated file. `.kill("SIGTERM")` lets FFmpeg close the file properly, on Windows too. Both end in an `error` event that says `ffmpeg was killed with signal ...`, as in `fluent-ffmpeg`.
+- `.kill()` stops at once and can leave a truncated file. `.kill("SIGTERM")` lets FFmpeg close the file properly, on Windows too, however long it takes. Set the `killTimeout` option, in ms, to force it after a while. Both end in an `error` event that says `ffmpeg was killed with signal ...`, as in `fluent-ffmpeg`.
 - An aborted `saveAsync()` rejects with `code: "ABORT_ERR"`. The incomplete file is not deleted.
 - Other codes: `ERR_FFMPEG_EXIT`, `ERR_FFMPEG_SPAWN`, `ERR_FFMPEG_TIMEOUT`, `ERR_INPUT_STREAM`, `ERR_OUTPUT_STREAM`.
 
@@ -126,7 +126,7 @@ Code written for `fluent-ffmpeg` chains `.on()` after `.save()`. A promise there
 No, the code is new. The API and its behavior come from `fluent-ffmpeg`, and its authors are credited in the [license](./LICENSE).
 
 **How do I escape a Windows path inside a filter?**
-As with `fluent-ffmpeg`, you escape it: `C\\:/videos/subs.srt`. Filter values are passed as you write them.
+As with `fluent-ffmpeg`, you escape the colon twice, which takes four backslashes in a JavaScript string: `"C\\\\:/videos/subs.srt"`. Filter values are passed as you write them.
 
 ## License
 

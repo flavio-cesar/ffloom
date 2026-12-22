@@ -29,7 +29,7 @@ export interface FfmpegCommandOptions {
   ffprobePath?: string;
   /** Input duration in seconds, for progress percent when FFmpeg cannot tell it (streams). */
   inputDuration?: number;
-  /** How long `.kill("SIGTERM")` waits, in ms, before forcing the process to stop. Default: 3000. */
+  /** Force the process to stop if `.kill("SIGTERM")` takes longer than this, in ms. Default: wait. */
   killTimeout?: number;
 }
 
@@ -51,6 +51,8 @@ export interface FfprobeOptions {
   signal?: AbortSignal;
   timeout?: number;
   ffprobePath?: string;
+  /** The ffmpeg in use. An ffprobe in the same folder is preferred to the one in the PATH. */
+  ffmpegPath?: string;
   /** Extra ffprobe arguments. */
   args?: string[];
   cwd?: string;

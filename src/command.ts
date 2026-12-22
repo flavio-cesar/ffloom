@@ -66,6 +66,7 @@ interface Job {
 const NON_FATAL_SIGNALS = new Set(["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGUSR1", "SIGUSR2"]);
 
 const invalid = (message: string) => new FfloomError(message, { code: "ERR_INVALID_ARG" });
+const ignore = () => {};
 const isObject = (value: unknown): value is object => value !== null && typeof value === "object";
 
 function newOutput(): OutputEntry {
@@ -97,7 +98,15 @@ function bitrateValue(bitrate: string | number): string {
   return /^\d+(\.\d+)?$/.test(String(bitrate)) ? `${bitrate}k` : String(bitrate);
 }
 
-/** Everything but a "-" lone dash that ffmpeg would mistake for a flag. */
+/**
+ * A stream can still fail after ffmpeg is done, for example when the rest of a download is
+ * cancelled. Without a listener, that would end the Node process.
+ */
+function ignoreLateErrors(stream: Readable | Writable): void {
+  if (!stream.listeners("error").includes(ignore)) stream.on("error", ignore);
+}
+
+/** A name such as "-out.mp4" would be read as an option. "-" alone means standard output. */
 function outputPath(target: string): string {
   return /^-./.test(target) ? `./${target}` : target;
 }
@@ -136,15 +145,17 @@ export class FfmpegCommand extends EventEmitter {
 
   constructor(input?: FfmpegInput | FfmpegCommandOptions, options?: FfmpegCommandOptions) {
     super();
+    if (ArrayBuffer.isView(input) || Array.isArray(input)) {
+      throw invalid("Invalid input: pass a file name or a readable stream, not a buffer or a list");
+    }
     const inputIsOptions = isObject(input) && !("readable" in input);
     this.options = { ...(inputIsOptions ? (input as FfmpegCommandOptions) : options) };
-    const noop = () => {};
     const { logger } = this.options;
     this.logger = {
-      debug: (...args) => (logger?.debug ?? noop)(...args),
-      info: (...args) => (logger?.info ?? noop)(...args),
-      warn: (...args) => (logger?.warn ?? noop)(...args),
-      error: (...args) => (logger?.error ?? noop)(...args),
+      debug: (...args) => (logger?.debug ?? ignore)(...args),
+      info: (...args) => (logger?.info ?? ignore)(...args),
+      warn: (...args) => (logger?.warn ?? ignore)(...args),
+      error: (...args) => (logger?.error ?? ignore)(...args),
     };
     const source = inputIsOptions ? this.options.source : (input ?? this.options.source);
     if (source) this.input(source as FfmpegInput);
@@ -476,8 +487,8 @@ export class FfmpegCommand extends EventEmitter {
   private async probe(options: FfprobeOptions, index = this.inputs.length - 1) {
     const input = this.inputs[index];
     if (!input) throw invalid(this.inputs.length ? "Invalid input index" : "No input specified");
-    const { ffprobePath, cwd } = this.options;
-    return ffprobeAsync(input.source, { ffprobePath, cwd, ...options });
+    const { ffprobePath, ffmpegPath, cwd } = this.options;
+    return ffprobeAsync(input.source, { ffprobePath, ffmpegPath, cwd, ...options });
   }
 
   public getAvailableFilters(callback: (err: any, filters: Filters) => void): void {
@@ -578,10 +589,12 @@ export class FfmpegCommand extends EventEmitter {
 
   /**
    * Stop the running ffmpeg. The default SIGKILL ends it at once and can leave a truncated
-   * file. SIGTERM and SIGINT ask it to stop and close the file properly. The command then
-   * emits "error" with "ffmpeg was killed with signal ...".
+   * file. SIGTERM and SIGINT ask it to stop and close the file properly, for as long as that
+   * takes, unless the `killTimeout` option sets a limit. The command then emits "error" with
+   * "ffmpeg was killed with signal ...".
    */
-  public kill(signal: NodeJS.Signals = "SIGKILL"): this {
+  public kill(name: NodeJS.Signals | (string & {}) = "SIGKILL"): this {
+    const signal = name as NodeJS.Signals;
     const job = this.currentJob;
     if (!job || job.finished) {
       this.logger.warn("No running ffmpeg process, cannot send signal");
@@ -603,8 +616,11 @@ export class FfmpegCommand extends EventEmitter {
     if (process.platform === "win32" && canType) job.proc.stdin?.write("q\n");
     else job.proc.kill(signal);
 
-    const timer = setTimeout(() => job.proc && forceKill(job.proc), this.options.killTimeout ?? 3000);
-    job.cleanup.push(() => clearTimeout(timer));
+    const { killTimeout } = this.options;
+    if (killTimeout !== undefined) {
+      const timer = setTimeout(() => job.proc && forceKill(job.proc), killTimeout);
+      job.cleanup.push(() => clearTimeout(timer));
+    }
     return this;
   }
 
@@ -618,7 +634,7 @@ export class FfmpegCommand extends EventEmitter {
   private applyNiceness(): void {
     const niceness = this.options.niceness ?? this.options.priority;
     const pid = this.ffmpegProc?.pid;
-    if (!niceness || !pid) return;
+    if (niceness === undefined || !pid) return;
     try {
       os.setPriority(pid, Math.min(19, Math.max(-20, Math.round(niceness))));
     } catch (err) {
@@ -678,7 +694,7 @@ export class FfmpegCommand extends EventEmitter {
     const proc = spawn(bin, args, { cwd, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     job.proc = proc;
     this.ffmpegProc = proc;
-    if (this.options.niceness ?? this.options.priority) this.applyNiceness();
+    this.applyNiceness();
 
     const codecData = new CodecDataParser();
     const stdout = new LineRing(stdoutLines);
@@ -695,7 +711,7 @@ export class FfmpegCommand extends EventEmitter {
     proc.stderr.setEncoding("utf8").on("data", (chunk: string) => stderr.append(chunk));
 
     // ffmpeg may close stdin early, and callers may write "q" to it after it is gone.
-    proc.stdin.on("error", () => {});
+    proc.stdin.on("error", ignore);
     const input = this.inputs.find((i) => typeof i.source !== "string")?.source as
       | Readable
       | undefined;
@@ -770,6 +786,7 @@ export class FfmpegCommand extends EventEmitter {
     source.on("error", onError);
     source.on("close", onClose);
     job.cleanup.push(() => {
+      ignoreLateErrors(source);
       source.off("error", onError);
       source.off("close", onClose);
       if (job.proc?.stdin) source.unpipe(job.proc.stdin);
@@ -793,6 +810,7 @@ export class FfmpegCommand extends EventEmitter {
     target.on("error", onError);
     target.on("close", onClose);
     job.cleanup.push(() => {
+      ignoreLateErrors(target);
       target.off("error", onError);
       target.off("close", onClose);
     });

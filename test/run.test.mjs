@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { getEventListeners } from "node:events";
+import os from "node:os";
 import { PassThrough, Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import ffmpeg, { ffprobeAsync } from "../dist/esm/index.js";
 import { event, isAlive, outcome, pattern, tempDir } from "./helpers.mjs";
 
@@ -56,12 +60,70 @@ test("a failing command emits one error with FFmpeg's message", async () => {
 test("a missing binary and a missing cwd are reported, not thrown", async () => {
   const missing = await outcome(ffmpeg(clip, { ffmpegPath: file("no-ffmpeg") }).save(file("x.avi")));
   assert.match(missing.err.message, /^Cannot find ffmpeg/);
+  assert.deepEqual(missing.seen, ["error"]);
   await assert.rejects(ffmpeg(clip, { cwd: file("nowhere") }).saveAsync("x.avi"), /folder in the "cwd" option/);
 });
 
 test("run() without an output throws at the call", () => {
   assert.throws(() => ffmpeg(clip).run(), /No output specified/);
   assert.throws(() => ffmpeg().input(null), /Invalid input/);
+});
+
+/** Runs a script on its own, to see whether the Node process survives and exits. */
+function script(body) {
+  const code = `const { PassThrough, Writable } = require("node:stream"); const ffmpeg = require("./dist/cjs/index.js");
+    const source = () => ffmpeg("testsrc=s=32x32:d=0.2").inputFormat("lavfi").videoCodec("mpeg4").format("avi"); ${body}`;
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  return spawnSync(process.execPath, ["-e", code], { cwd: root, encoding: "utf8", timeout: 20_000 });
+}
+
+test("streams that fail after the end do not crash the process", () => {
+  const target = script(`const t = new PassThrough(); t.resume();
+    source().on("end", () => { t.destroy(new Error("late")); setTimeout(() => console.log("alive"), 100); }).pipe(t, { end: false });`);
+  assert.equal(target.stdout, "alive\n", target.stderr);
+  const input = script(`const s = new PassThrough(); s.write("x");
+    ffmpeg(s).output("x.avi").on("error", () => { s.destroy(new Error("late")); setTimeout(() => console.log("alive"), 100); }).run().kill();`);
+  assert.equal(input.stdout, "alive\n", input.stderr);
+});
+
+test("a finished command does not keep the process open until its timeout", () => {
+  const started = Date.now();
+  const { stdout } = script(`const c = source(); c.options.timeout = 60; c.on("end", () => console.log("end")).pipe().resume();`);
+  assert.equal(stdout, "end\n");
+  assert.ok(Date.now() - started < 15_000);
+});
+
+test("no listeners are left on streams and signals", async () => {
+  const sink = new PassThrough();
+  sink.resume();
+  const before = sink.listenerCount("close");
+  const { signal } = new AbortController();
+  for (let i = 0; i < 3; i += 1) {
+    await pattern(0.2).format("avi").output(sink, { end: false }).runAsync({ signal });
+  }
+  assert.equal(sink.listenerCount("close"), before);
+  assert.ok(sink.listenerCount("error") <= 2);
+  assert.equal(getEventListeners(signal, "abort").length, 0);
+
+  const source = fs.createReadStream(clip);
+  const closing = source.listenerCount("close");
+  const cmd = ffmpeg(source).output(file("s.avi"));
+  await cmd.runAsync();
+  assert.ok(source.listenerCount("close") <= closing);
+});
+
+test("only the last lines of the output are kept", async () => {
+  const cmd = ffmpeg(clip, { stdoutLines: 3 });
+  const { stderr } = await cmd.saveAsync(file("lines.avi"));
+  assert.equal(stderr.split("\n").length, 3);
+});
+
+test("a failed kill() is not reported as a missing ffmpeg", async () => {
+  const cmd = pattern(0.5, { realtime: true }).save(file("k.avi"));
+  const done = outcome(cmd);
+  await event(cmd, "start");
+  cmd.ffmpegProc.emit("error", new Error("kill EPERM"));
+  assert.equal((await done).type, "end");
 });
 
 test("reads from a stream and writes to a stream", async () => {
@@ -188,6 +250,38 @@ test("kill() right after run() prevents the start, and without a process it only
   assert.match(warnings[0], /No running ffmpeg/);
 });
 
+const posix = { skip: process.platform === "win32" };
+const program = (name, body) => {
+  fs.writeFileSync(file(name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return file(name);
+};
+
+test("SIGTERM waits as long as ffmpeg needs, unless killTimeout sets a limit", posix, async () => {
+  const slow = program("slow.sh", "trap 'sleep 4; exit 0' TERM\nwhile :; do sleep 0.1; done");
+  const stop = async (options) => {
+    const cmd = ffmpeg(clip, { ffmpegPath: slow, ...options }).save(file("t.avi"));
+    const done = outcome(cmd);
+    await event(cmd, "start");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const started = Date.now();
+    cmd.kill("SIGTERM");
+    await done;
+    return Date.now() - started;
+  };
+  assert.ok((await stop({})) >= 3900);
+  assert.ok((await stop({ killTimeout: 300 })) < 3000);
+});
+
+test("a child that keeps the pipes open does not hold the command", posix, async () => {
+  const cmd = ffmpeg(clip, { ffmpegPath: program("parent.sh", "sleep 8 &\nsleep 30") }).save(file("t.avi"));
+  const done = outcome(cmd);
+  await event(cmd, "start");
+  const started = Date.now();
+  cmd.kill();
+  await done;
+  assert.ok(Date.now() - started < 4000);
+});
+
 test("pausing and resuming is not a failure", { skip: process.platform === "win32" }, async () => {
   const cmd = pattern(1, { realtime: true }).save(file("paused.avi"));
   const done = outcome(cmd);
@@ -265,10 +359,19 @@ test("screenshots: a number, seconds in any order and errors", async () => {
   assert.equal((await outcome(ffmpeg(clip).screenshots(1, folder))).type, "end");
   assert.deepEqual(fs.readdirSync(folder), ["tn.png"]);
   const marks = ffmpeg(clip).takeScreenshots({ timemarks: ["00:01.5", 0.5], folder, filename: "at-%s" });
+  let line;
+  marks.on("start", (text) => (line = text));
   assert.equal((await outcome(marks)).type, "end");
+  assert.match(line, /^ffmpeg -ss 0\.5 -i .* -ss 1 /); // Sorted: one seek, then the difference.
   assert.deepEqual(fs.readdirSync(folder).sort(), ["at-0.5.png", "at-1.5.png", "tn.png"]);
   assert.match((await outcome(ffmpeg(file("no.mp4")).screenshots(1, folder))).err.message, /No such file/);
   assert.throws(() => ffmpeg(clip).screenshots({ folder }), /neither a count nor a timemark/);
+});
+
+test("screenshots create their folder inside the command's cwd", async () => {
+  const cmd = ffmpeg("clip.avi", { cwd: dir }).screenshots({ count: 1, folder: "relative" });
+  assert.equal((await outcome(cmd)).type, "end");
+  assert.ok(fs.existsSync(file("relative/tn.png")));
 });
 
 test("mergeToFile joins the inputs", async () => {
@@ -278,13 +381,21 @@ test("mergeToFile joins the inputs", async () => {
   assert.equal((await ffprobeAsync(file("joined.avi"))).format.duration, 4);
 });
 
-test("niceness changes the priority of ffmpeg", async () => {
-  const os = await import("node:os");
-  const cmd = pattern(30, { realtime: true });
-  cmd.options.niceness = 10;
-  const done = outcome(cmd.save(file("nice.avi")));
-  await event(cmd, "start");
-  assert.ok(os.getPriority(cmd.ffmpegProc.pid) > 0);
-  cmd.kill();
-  await done;
+test("niceness and priority, and renice() back to normal", async () => {
+  const normal = os.getPriority();
+  for (const option of ["niceness", "priority"]) {
+    const cmd = pattern(30, { realtime: true });
+    cmd.options[option] = 19;
+    const done = outcome(cmd.save(file("nice.avi")));
+    await event(cmd, "start");
+    const { pid } = cmd.ffmpegProc;
+    assert.ok(os.getPriority(pid) > normal, option);
+    // Only an administrator can raise a priority on Linux and macOS.
+    if (process.platform === "win32" && option === "niceness") {
+      cmd.renice(0);
+      assert.equal(os.getPriority(pid), 0);
+    }
+    cmd.kill();
+    await done;
+  }
 });

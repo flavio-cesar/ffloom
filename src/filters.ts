@@ -7,10 +7,10 @@ export function linkLabel(name: string): string {
 
 /**
  * Argument for `-map`. Link labels are wrapped in brackets, as fluent-ffmpeg does.
- * Stream specifiers ("0:v", "1:a:0?", "-0:s", "0") must reach FFmpeg untouched.
+ * Stream specifiers ("0:v", "1:a:0?", "-0:s") must reach FFmpeg untouched.
  */
 export function mapArgument(spec: string): string {
-  return /^-?\d+(:|\?|$)/.test(spec) ? spec : linkLabel(spec);
+  return /^(\d+:|-\d)/.test(spec) ? spec : linkLabel(spec);
 }
 
 function optionValue(value: unknown): string {

@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import ffmpeg, { ffprobeAsync } from "../dist/esm/index.js";
 import { pattern, tempDir } from "./helpers.mjs";
 
+const missingEnv = { FFMPEG_PATH: "/nowhere/ffmpeg", FFPROBE_PATH: "/nowhere/ffprobe" };
+
 const clip = path.join(tempDir(), "clip.avi");
 test.before(() => pattern(1).outputOptions("-metadata", "title=2024").saveAsync(clip));
 
@@ -85,6 +87,28 @@ test("streams: reads one, and reports its failure", async () => {
   const broken = new Readable({ read() {} });
   setTimeout(() => broken.destroy(new Error("gone")), 50);
   await assert.rejects(ffprobeAsync(broken), /Input stream error: gone/);
+});
+
+test("a command looks for its input in its own cwd", async () => {
+  const command = ffmpeg(path.basename(clip), { cwd: path.dirname(clip) });
+  assert.equal((await command.ffprobeAsync()).format.duration, 1);
+});
+
+test("which ffprobe: next to the configured ffmpeg, and never from a wrong variable", () => {
+  const folder = path.join(path.dirname(clip), "tools");
+  fs.mkdirSync(folder);
+  for (const name of ["ffmpeg.exe", "ffprobe.exe"]) fs.writeFileSync(path.join(folder, name), "");
+  const { env } = process;
+  try {
+    process.env = { ...env, ...missingEnv };
+    assert.doesNotMatch(ffmpeg.resolveFfmpegExecutable() + ffmpeg.resolveFfprobeExecutable(), /nowhere/);
+    assert.equal(ffmpeg.resolveFfprobeExecutable(undefined, path.join(folder, "ffmpeg.exe")), path.join(folder, "ffprobe.exe"));
+    ffmpeg.setFfmpegPath(path.join(folder, "ffmpeg.exe"));
+    assert.equal(ffmpeg.resolveFfprobeExecutable(), path.join(folder, "ffprobe.exe"));
+  } finally {
+    ffmpeg.setFfmpegPath(null);
+    process.env = env;
+  }
 });
 
 test("abort and timeout stop ffprobe", async () => {

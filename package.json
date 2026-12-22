@@ -1,7 +1,7 @@
 {
   "name": "ffloom",
   "version": "0.2.0",
-  "description": "Maintained replacement for fluent-ffmpeg: same API, TypeScript types, zero dependencies, promises and AbortSignal",
+  "description": "Drop-in replacement for fluent-ffmpeg: same API, TypeScript types, zero dependencies, promises and AbortSignal",
   "license": "MIT",
   "main": "./dist/cjs/index.js",
   "types": "./dist/cjs/index.d.ts",

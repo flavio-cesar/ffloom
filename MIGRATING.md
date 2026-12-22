@@ -25,7 +25,7 @@ What it changes:
 | `"fluent-ffmpeg"` in `package.json` | `"ffloom"` |
 | `"@types/fluent-ffmpeg"` in `package.json` | removed, the types are included |
 
-It reads `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`, `.cts`, `.mts` and `.tsx`. Other files that mention `fluent-ffmpeg`, such as `.vue` and `.svelte`, are listed for you to change by hand. Comments and ordinary text stay as they are.
+It reads `.js`, `.cjs`, `.mjs`, `.jsx`, `.ts`, `.cts`, `.mts` and `.tsx`. Other files that mention `fluent-ffmpeg`, such as `.vue` and `.svelte`, are listed for you to change by hand. Comments and ordinary text stay as they are. Folders such as `dist`, `build` and the ones that start with a dot are skipped and listed.
 
 ## 2. Solve what it lists
 
