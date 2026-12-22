@@ -159,6 +159,16 @@ test("files it must not damage", () => {
   assert.match(read(dir, "src/build/index.js"), /'ffloom'/);
 });
 
+test("function types inside a mock, files with a BOM and files in UTF-16", () => {
+  const mock = migrateCode('await vi.importActual<() => typeof import("fluent-ffmpeg")>("fluent-ffmpeg");');
+  assert.deepEqual([mock.changes, mock.warnings], [2, []]);
+  const dir = tempDir();
+  fs.writeFileSync(path.join(dir, "package.json"), '\ufeff{"dependencies":{"fluent-ffmpeg":"2"}}');
+  fs.writeFileSync(path.join(dir, "a.js"), Buffer.from("\ufeffrequire('fluent-ffmpeg')", "utf16le"));
+  assert.match(cli(dir, "migrate", "--write").stdout, /a\.js:1 {2}Not a UTF-8 file/);
+  assert.equal(read(dir, "package.json"), `\ufeff{\n  "dependencies": {\n    "ffloom": "^${version}"\n  }\n}`);
+});
+
 test("the command line explains wrong use", async () => {
   assert.equal(cli(root, "--version").stdout.trim(), version);
   assert.equal(cli(root).status, 1);

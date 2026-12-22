@@ -37,6 +37,7 @@ export function migrateCode(code) {
     let depth = 0;
     for (; i >= 0; i -= 1) {
       if (tokens[i].type === "string") continue;
+      if (tokens[i].value === ">" && tokens[i - 1]?.value === "=") continue; // () => type
       if (tokens[i].value === close) depth += 1;
       else if (tokens[i].value === open && (depth -= 1) === 0) return i;
     }
@@ -107,7 +108,8 @@ export function migrateCode(code) {
 
 /** Swap the dependency, keeping the order, the indentation and the final newline. */
 export function migratePackageJson(text, version) {
-  const pkg = JSON.parse(text);
+  const bom = text.startsWith("\ufeff") ? "\ufeff" : "";
+  const pkg = JSON.parse(text.slice(bom.length));
   const warnings = [];
   let changes = 0;
   for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
@@ -135,7 +137,7 @@ export function migratePackageJson(text, version) {
   if (!changes) return { code: text, changes, warnings };
   const indent = text.match(/^[ \t]+(?=")/m)?.[0] ?? "  ";
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  let code = JSON.stringify(pkg, null, indent).replace(/\n/g, eol);
+  let code = bom + JSON.stringify(pkg, null, indent).replace(/\n/g, eol);
   if (/\n$/.test(text)) code += eol;
   return { code, changes, warnings };
 }
@@ -178,7 +180,7 @@ export function migrate(targets, { version, write = false }) {
       try {
         text = readText(file);
         if (text === null) {
-          const mentions = fs.readFileSync(file, "latin1").includes(OLD);
+          const mentions = fs.readFileSync(file, "latin1").replaceAll("\0", "").includes(OLD);
           result = {
             changes: 0,
             warnings: mentions ? [{ line: 1, message: "Not a UTF-8 file, so it was not changed. Convert it to UTF-8 or change it by hand." }] : [],

@@ -238,6 +238,25 @@ test('kill("SIGTERM") leaves a finished, readable file', async () => {
   assert.ok(format.duration > 0 && format.duration < 29);
 });
 
+test('kill("SIGTERM") works when ffmpeg does not read the keyboard', async () => {
+  const deaf = pattern(30, { realtime: true }).outputOptions("-nostdin").save(file("deaf.avi"));
+  const stopped = outcome(deaf);
+  await event(deaf, "progress");
+  const { pid } = deaf.ffmpegProc;
+  deaf.kill("SIGTERM");
+  assert.match((await stopped).err.message, /SIGTERM/);
+  assert.equal(isAlive(pid), false);
+
+  const source = new PassThrough();
+  source.write(fs.readFileSync(clip));
+  const fed = ffmpeg(source).videoCodec("mpeg4").save(file("fed.mp4"));
+  const closed = outcome(fed);
+  await event(fed, "codecData");
+  fed.kill("SIGTERM");
+  assert.match((await closed).err.message, /SIGTERM/);
+  assert.ok((await ffprobeAsync(file("fed.mp4"))).format.duration > 0);
+});
+
 test("kill() right after run() prevents the start, and without a process it only warns", async () => {
   let started = false;
   const cmd = pattern(1).save(file("never.avi")).on("start", () => (started = true));

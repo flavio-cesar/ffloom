@@ -79,13 +79,15 @@ export function resolveFfmpegExecutable(override?: string): string {
 /** `ffmpeg` is the path a command uses. An ffprobe in the same folder is a good match for it. */
 export function resolveFfprobeExecutable(override?: string, ffmpeg?: string): string {
   const configured = ffmpeg || getGlobalState().ffmpegPath || fromEnvironment("FFMPEG_PATH");
+  const folder = configured && path.dirname(configured);
+  const names = [`ffprobe${path.extname(configured ?? "")}`, "ffprobe.exe"];
   const sibling =
-    configured && path.join(path.dirname(configured), `ffprobe${path.extname(configured)}`);
+    folder && folder !== "." && names.map((n) => path.join(folder, n)).find((f) => fs.existsSync(f));
   return (
     override ||
     getGlobalState().ffprobePath ||
     fromEnvironment("FFPROBE_PATH") ||
-    (sibling && path.dirname(configured) !== "." && fs.existsSync(sibling) ? sibling : null) ||
+    sibling ||
     fromFfbins("ffprobe") ||
     fromWindowsPath("ffprobe") ||
     "ffprobe"

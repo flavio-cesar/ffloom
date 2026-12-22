@@ -5,7 +5,7 @@ import os from "node:os";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { applyAliases, type AliasMethods } from "./aliases.js";
 import { getCodecs, getEncoders, getFilters, getFormats } from "./capabilities.js";
-import { forceKill, onClosed } from "./child.js";
+import { forceKill, ignore, ignoreLateErrors, onClosed } from "./child.js";
 import { exitError, FfloomError, killedError, NotSupportedError } from "./errors.js";
 import { ffprobeAsync, parseProbeArguments, toCallback, type FfprobeCallback } from "./ffprobe.js";
 import { mapArgument, normalizeFilters } from "./filters.js";
@@ -66,7 +66,8 @@ interface Job {
 const NON_FATAL_SIGNALS = new Set(["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGUSR1", "SIGUSR2"]);
 
 const invalid = (message: string) => new FfloomError(message, { code: "ERR_INVALID_ARG" });
-const ignore = () => {};
+/** Longest wait that setTimeout() accepts. */
+const MAX_DELAY = 2 ** 31 - 1;
 const isObject = (value: unknown): value is object => value !== null && typeof value === "object";
 
 function newOutput(): OutputEntry {
@@ -96,14 +97,6 @@ function optionList(args: unknown[]): string[] {
 /** 192, "192" and "192k" all mean 192 kbit/s. "1.5M" stays as written. */
 function bitrateValue(bitrate: string | number): string {
   return /^\d+(\.\d+)?$/.test(String(bitrate)) ? `${bitrate}k` : String(bitrate);
-}
-
-/**
- * A stream can still fail after ffmpeg is done, for example when the rest of a download is
- * cancelled. Without a listener, that would end the Node process.
- */
-function ignoreLateErrors(stream: Readable | Writable): void {
-  if (!stream.listeners("error").includes(ignore)) stream.on("error", ignore);
 }
 
 /** A name such as "-out.mp4" would be read as an option. "-" alone means standard output. */
@@ -589,9 +582,9 @@ export class FfmpegCommand extends EventEmitter {
 
   /**
    * Stop the running ffmpeg. The default SIGKILL ends it at once and can leave a truncated
-   * file. SIGTERM and SIGINT ask it to stop and close the file properly, for as long as that
-   * takes, unless the `killTimeout` option sets a limit. The command then emits "error" with
-   * "ffmpeg was killed with signal ...".
+   * file. SIGTERM and SIGINT ask it to stop and close the file properly. It can take as long
+   * as it needs, or up to the `killTimeout` option, which is 30 seconds on Windows. The
+   * command then emits "error" with "ffmpeg was killed with signal ...".
    */
   public kill(name: NodeJS.Signals | (string & {}) = "SIGKILL"): this {
     const signal = name as NodeJS.Signals;
@@ -611,17 +604,36 @@ export class FfmpegCommand extends EventEmitter {
       forceKill(job.proc);
       return this;
     }
-    // Windows has no signals: Node would terminate the process. Typing "q" is the clean way.
-    const canType = !this.inputs.some((i) => typeof i.source !== "string");
-    if (process.platform === "win32" && canType) job.proc.stdin?.write("q\n");
-    else job.proc.kill(signal);
+    if (!this.askToStop(job.proc, signal)) {
+      forceKill(job.proc);
+      return this;
+    }
 
-    const { killTimeout } = this.options;
-    if (killTimeout !== undefined) {
-      const timer = setTimeout(() => job.proc && forceKill(job.proc), killTimeout);
+    // On Windows, an ffmpeg that waits for the network does not notice the request.
+    const limit = this.options.killTimeout ?? (process.platform === "win32" ? 30_000 : Infinity);
+    if (limit !== Infinity) {
+      const timer = setTimeout(() => job.proc && forceKill(job.proc), Math.min(limit, MAX_DELAY));
       job.cleanup.push(() => clearTimeout(timer));
     }
     return this;
+  }
+
+  /** False when there is no clean way to stop this ffmpeg. */
+  private askToStop(proc: ChildProcess, signal: NodeJS.Signals): boolean {
+    const input = this.inputs.find((i) => typeof i.source !== "string")?.source as
+      | Readable
+      | undefined;
+    if (input) {
+      // While it waits for more data, ffmpeg does not notice signals either.
+      input.unpipe(proc.stdin!);
+      proc.stdin!.end();
+    }
+    if (process.platform !== "win32") return proc.kill(signal);
+    // Windows has no signals: Node would terminate the process. Typing "q" is the clean way.
+    if (input) return true;
+    if (this.getArgs().includes("-nostdin")) return false;
+    proc.stdin!.write("q\n");
+    return true;
   }
 
   /** Change the process priority, from -20 (highest) to 19 (lowest). Works on Windows too. */

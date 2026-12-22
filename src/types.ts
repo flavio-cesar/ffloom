@@ -29,7 +29,10 @@ export interface FfmpegCommandOptions {
   ffprobePath?: string;
   /** Input duration in seconds, for progress percent when FFmpeg cannot tell it (streams). */
   inputDuration?: number;
-  /** Force the process to stop if `.kill("SIGTERM")` takes longer than this, in ms. Default: wait. */
+  /**
+   * Force the process to stop if `.kill("SIGTERM")` takes longer than this, in ms.
+   * Default: 30000 on Windows, no limit on other systems.
+   */
   killTimeout?: number;
 }
 

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { Readable } from "node:stream";
-import { forceKill, onClosed } from "./child.js";
+import { forceKill, ignore, ignoreLateErrors, onClosed } from "./child.js";
 import { FfloomError } from "./errors.js";
 import { resolveFfprobeExecutable } from "./state.js";
 import type { FfprobeData, FfprobeOptions } from "./types.js";
@@ -110,7 +110,10 @@ export function ffprobeAsync(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener("abort", onAbort);
-      stream?.off("error", onInputError);
+      if (stream) {
+        ignoreLateErrors(stream);
+        stream.off("error", onInputError);
+      }
       if (err) reject(err);
       else resolve(data!);
     };
@@ -145,7 +148,7 @@ export function ffprobeAsync(
     if (stream && child.stdin) {
       stream.on("error", onInputError);
       // ffprobe closes stdin as soon as it has read enough. That is not an error.
-      child.stdin.on("error", () => {});
+      child.stdin.on("error", ignore);
       child.stdin.on("close", () => {
         stream.unpipe(child.stdin!);
         stream.pause();

@@ -1,5 +1,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
+
+export const ignore = () => {};
+
+/**
+ * A stream can still fail after ffmpeg is done, for example when the rest of a download is
+ * cancelled. Without a listener, that would end the Node process.
+ */
+export function ignoreLateErrors(stream: Readable | Writable): void {
+  if (!stream.listeners("error").includes(ignore)) stream.on("error", ignore);
+}
 
 /**
  * End a process at once. On Windows, ffmpeg is often a small launcher (Chocolatey, Scoop)

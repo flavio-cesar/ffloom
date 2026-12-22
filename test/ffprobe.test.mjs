@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -118,8 +118,20 @@ test("abort and timeout stop ffprobe", async () => {
   await assert.rejects(ffprobeAsync(idle(), { timeout: 100 }), { code: "ERR_FFPROBE_TIMEOUT" });
 });
 
+test("a stream that fails after ffprobe is done does not crash the process", () => {
+  const code = `const f=require("./dist/cjs/index.js"); const s=require("node:fs").createReadStream(${JSON.stringify(clip)});
+    f.ffprobeAsync(s).then(()=>{s.emit("error",new Error("late"));console.log("alive")});`;
+  const { stdout, stderr } = spawnSync(process.execPath, ["-e", code], { cwd: fileURLToPath(new URL("..", import.meta.url)), encoding: "utf8" });
+  assert.equal(stdout, "alive\n", stderr);
+});
+
+test("which ffprobe: the .exe of a Windows path can be left out", { skip: process.platform !== "win32" }, () => {
+  const folder = tempDir();
+  fs.writeFileSync(path.join(folder, "ffprobe.exe"), "");
+  assert.equal(ffmpeg.resolveFfprobeExecutable(undefined, path.join(folder, "ffmpeg")), path.join(folder, "ffprobe.exe"));
+});
+
 test("an exception in the callback is a normal uncaught exception", async () => {
-  const { spawnSync } = await import("node:child_process");
   const code = `const f=require("./dist/cjs/index.js");
     process.on("uncaughtException",(e)=>{console.log("caught",e.message);process.exit(0)});
     f.ffprobe("missing.mp4",()=>{throw new Error("mine")});`;
