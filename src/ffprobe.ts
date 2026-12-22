@@ -7,50 +7,46 @@ import type { FfprobeData, FfprobeOptions } from "./types.js";
 
 type Json = Record<string, unknown>;
 
-/** Fields ffprobe's text output prints as "N/A" and its JSON output leaves out. */
-const OPTIONAL_STREAM_FIELDS = [
-  "id",
-  "start_pts",
-  "start_time",
-  "duration_ts",
-  "duration",
-  "bit_rate",
-  "max_bit_rate",
-  "bits_per_raw_sample",
-  "nb_frames",
-  "nb_read_frames",
-  "nb_read_packets",
-];
-const OPTIONAL_VIDEO_FIELDS = ["sample_aspect_ratio", "display_aspect_ratio", "timecode"];
-const OPTIONAL_FORMAT_FIELDS = ["start_time", "duration", "size", "bit_rate"];
+/**
+ * fluent-ffmpeg reads ffprobe's text output, which prints a marker for values it does not
+ * know. The JSON output leaves those fields out, so they are put back here.
+ */
+const markers = (value: string, fields: string) =>
+  Object.fromEntries(fields.split(" ").map((field) => [field, value]));
+
+const MISSING_IN_FORMAT = markers("N/A", "start_time duration size bit_rate");
+const MISSING_IN_STREAM = markers(
+  "N/A",
+  "id start_pts start_time duration_ts duration bit_rate max_bit_rate bits_per_raw_sample " +
+    "nb_frames nb_read_frames nb_read_packets"
+);
+const MISSING_IN_AUDIO = { ...MISSING_IN_STREAM, ...markers("unknown", "profile channel_layout") };
+const MISSING_IN_VIDEO = {
+  ...MISSING_IN_STREAM,
+  ...markers("N/A", "sample_aspect_ratio display_aspect_ratio"),
+  ...markers("unknown", "profile color_range color_space color_transfer color_primaries field_order"),
+  chroma_location: "unspecified",
+};
 
 /** fluent-ffmpeg turns every plain decimal value into a number, except inside tags. */
-function convert(raw: unknown, optional: string[]): Json {
+function convert(raw: Json, missing: Json = {}): Json {
   const out: Json = {};
-  for (const [key, value] of Object.entries((raw ?? {}) as Json)) {
-    out[key] =
-      typeof value === "string" && /^\d+(\.\d+)?$/.test(value) ? Number(value) : value;
+  for (const [key, value] of Object.entries(raw)) {
+    out[key] = typeof value === "string" && /^\d+(\.\d+)?$/.test(value) ? Number(value) : value;
   }
-  for (const key of optional) out[key] ??= "N/A";
-  return out;
+  return { ...missing, ...out };
 }
 
 /** Give ffprobe's JSON the types and "N/A" markers fluent-ffmpeg users expect. */
 export function normalizeFfprobeJson(raw: unknown): FfprobeData {
   const data = (raw ?? {}) as { streams?: Json[]; format?: Json; chapters?: Json[] };
+  const missing = (type: unknown) =>
+    type === "video" ? MISSING_IN_VIDEO : type === "audio" ? MISSING_IN_AUDIO : MISSING_IN_STREAM;
   return {
-    streams: (data.streams ?? []).map((stream) =>
-      convert(
-        stream,
-        stream.codec_type === "video"
-          ? [...OPTIONAL_STREAM_FIELDS, ...OPTIONAL_VIDEO_FIELDS]
-          : OPTIONAL_STREAM_FIELDS
-      )
-    ) as unknown as FfprobeData["streams"],
-    // No "format" key means the caller turned it off with extra arguments.
-    format: (data.format ? convert(data.format, OPTIONAL_FORMAT_FIELDS) : {}) as FfprobeData["format"],
-    chapters: (data.chapters ?? []).map((c) => convert(c, [])) as FfprobeData["chapters"],
-  };
+    streams: (data.streams ?? []).map((s) => convert(s, missing(s.codec_type))),
+    format: data.format ? convert(data.format, MISSING_IN_FORMAT) : {},
+    chapters: (data.chapters ?? []).map((c) => convert(c)),
+  } as unknown as FfprobeData;
 }
 
 export function ffprobeAsync(

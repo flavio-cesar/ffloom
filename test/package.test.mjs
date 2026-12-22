@@ -50,6 +50,13 @@ test("import, require and the ffloom command work when installed", () => {
   assert.match(execSync("npx --no-install ffloom --version", { cwd: app, encoding: "utf8" }), /^\d+\.\d+\.\d+/);
 });
 
+test("works installed under the name fluent-ffmpeg (npm alias)", () => {
+  fs.cpSync(path.join(app, "node_modules/ffloom"), path.join(app, "node_modules/fluent-ffmpeg"), { recursive: true });
+  assert.equal(run(app, "-e", 'console.log(typeof require("fluent-ffmpeg")("a").withSize)'), "function");
+  assert.equal(run(app, "--input-type=module", "-e", 'import f from "fluent-ffmpeg"; console.log(typeof f.ffprobe)'), "function");
+  fs.rmSync(path.join(app, "node_modules/fluent-ffmpeg"), { recursive: true });
+});
+
 test("finds @ffbins next to it, whatever the current folder", () => {
   const show = 'console.log(f.resolveFfmpegExecutable())';
   fs.writeFileSync(path.join(app, "esm.mjs"), `import f from "ffloom"; ${show}`);

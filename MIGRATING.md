@@ -55,7 +55,7 @@ These work in a different way:
 
 - `ffloom` does not check whether formats and codecs exist. If one does not, the message comes from FFmpeg, instead of `Video codec ... is not available`.
 - `ffmpeg` receives `-c:v`, `-c:a`, `-vf` and `-af`, which mean the same as `-vcodec`, `-acodec`, `-filter:v` and `-filter:a`. This only matters to tests that compare the command line.
-- `ffprobe` results come from its JSON output. Chapters are included, and a few fields that repeat zeros or codec tags may differ.
+- `ffprobe` results include chapters. In `fluent-ffmpeg` that list was empty unless you passed `-show_chapters`.
 - `progress` reports a missing number as `0`, not `NaN`, and `percent` never goes over 100.
 
 ## Trying it without changing code

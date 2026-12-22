@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -39,6 +40,33 @@ test("numbers, N/A and tags have the types fluent-ffmpeg gives them", async () =
   assert.equal(streams[0].disposition.attached_pic, 0);
   assert.equal(format.tags.title, "2024");
   assert.deepEqual(chapters, []);
+});
+
+test("the same fields and values as ffprobe's text output, which fluent-ffmpeg reads", async () => {
+  const source = () => ffmpeg("testsrc=s=64x48:d=1").inputFormat("lavfi").input("sine=d=1").inputFormat("lavfi");
+  const make = {
+    "a.mp4": source().videoCodec("mpeg4").audioCodec("aac"),
+    "a.mkv": source().videoCodec("ffv1").audioCodec("pcm_s16le"),
+    "a.png": source().frames(1).noAudio(),
+    "a.wav": source().noVideo(),
+  };
+  for (const [name, command] of Object.entries(make)) {
+    const file = path.join(path.dirname(clip), name);
+    await command.saveAsync(file);
+    const text = execFileSync(ffmpeg.resolveFfprobeExecutable(), ["-v", "error", "-show_streams", "-show_format", file], { encoding: "utf8" });
+    const blocks = [...text.matchAll(/^\[(STREAM|FORMAT)\]\r?\n(.*?)^\[\/\1\]/gms)].map(([, , body]) =>
+      Object.fromEntries(
+        body.split(/\r?\n/).map((l) => l.match(/^([a-z][^=:]*)=(.*)$/)).filter(Boolean)
+          .map(([, key, value]) => [key, /^\d+(\.\d+)?$/.test(value) ? Number(value) : value])
+      )
+    );
+    const data = await ffprobeAsync(file);
+    [...data.streams, data.format].forEach((ours, i) => {
+      const { tags, disposition, side_data_list, ...plain } = ours;
+      if (typeof plain.level === "number" && plain.level < 0) plain.level = String(plain.level);
+      assert.deepEqual(plain, blocks[i], `${name}, block ${i}`);
+    });
+  }
 });
 
 test("errors carry ffprobe's own message", async () => {
